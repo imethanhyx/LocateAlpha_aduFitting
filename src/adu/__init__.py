@@ -1,0 +1,1 @@
+"""ADU rectangle finder package."""
