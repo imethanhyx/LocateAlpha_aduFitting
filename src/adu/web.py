@@ -20,6 +20,28 @@ from src.adu.config import APP_ROOT, DATA_DIR, DEFAULT_INPUT, WEB_INPUT_EXTENSIO
 from src.adu.solver import solve
 
 
+SEARCH_MODES = {
+    "fast": {
+        "grid_step": 5.0,
+        "angle_precision": 2.0,
+        "max_aspect_ratio": 3.0,
+        "candidates_to_check": 100,
+    },
+    "balanced": {
+        "grid_step": 2.01,
+        "angle_precision": 1.0,
+        "max_aspect_ratio": 3.0,
+        "candidates_to_check": 250,
+    },
+    "detailed": {
+        "grid_step": 1.0,
+        "angle_precision": 0.5,
+        "max_aspect_ratio": 3.0,
+        "candidates_to_check": 600,
+    },
+}
+
+
 def available_input_files() -> list[str]:
     files = []
     for path in DATA_DIR.iterdir():
@@ -59,8 +81,10 @@ def coerce_int(payload: dict, key: str, default: int, minimum: int | None = None
     return number
 
 
-def run_web_analysis(payload: dict) -> dict:
+def run_web_analysis(payload: dict, progress_callback=None) -> dict:
     input_path = safe_input_path(str(payload.get("input") or DEFAULT_INPUT))
+    mode = str(payload.get("search_mode") or "balanced")
+    mode_settings = SEARCH_MODES.get(mode, SEARCH_MODES["balanced"])
 
     with tempfile.TemporaryDirectory(prefix="adu-web-") as temp_dir:
         output_path = Path(temp_dir) / "adu_results.geojson"
@@ -68,14 +92,14 @@ def run_web_analysis(payload: dict) -> dict:
         args = argparse.Namespace(
             input=str(input_path),
             output=str(output_path),
-            grid_step=coerce_float(payload, "grid_step", 2.01, minimum=0.01),
-            angle_precision=coerce_float(payload, "angle_precision", 1.0, minimum=0.01),
+            grid_step=mode_settings["grid_step"],
+            angle_precision=mode_settings["angle_precision"],
             setback=coerce_float(payload, "setback", 5.0, minimum=0.0),
             building_clearance=coerce_float(payload, "building_clearance", 1.0, minimum=0.0),
-            min_width=coerce_float(payload, "min_width", 0.0, minimum=0.0),
-            min_height=coerce_float(payload, "min_height", 0.0, minimum=0.0),
-            max_aspect_ratio=coerce_float(payload, "max_aspect_ratio", 3.0, minimum=1.0),
-            candidates_to_check=coerce_int(payload, "candidates_to_check", 250, minimum=1),
+            min_width=10.0,
+            min_height=10.0,
+            max_aspect_ratio=mode_settings["max_aspect_ratio"],
+            candidates_to_check=mode_settings["candidates_to_check"],
             plot_file=str(plot_path),
             plot_dpi=coerce_int(payload, "plot_dpi", 180, minimum=72),
             no_plot_file=False,
@@ -85,7 +109,7 @@ def run_web_analysis(payload: dict) -> dict:
 
         log_buffer = io.StringIO()
         with contextlib.redirect_stdout(log_buffer):
-            solve(args)
+            solve(args, progress_callback=progress_callback)
 
         results = json.loads(output_path.read_text())
         areas = [
@@ -111,7 +135,7 @@ def web_app_html() -> str:
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ADU Rectangle Finder</title>
+  <title>ADU Placement Analysis</title>
   <style>
     :root {
       color-scheme: light;
@@ -125,6 +149,7 @@ def web_app_html() -> str:
       --warning: #9b4d1f;
     }
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
     body {
       margin: 0;
       font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -207,6 +232,34 @@ def web_app_html() -> str:
       grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 12px;
     }
+    .mode-options {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .mode-options label {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 38px;
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      background: #fff;
+      cursor: pointer;
+      font-size: 14px;
+    }
+    .mode-options input {
+      position: absolute;
+      opacity: 0;
+      pointer-events: none;
+      width: 1px;
+      height: 1px;
+    }
+    .mode-options label:has(input:checked) {
+      border-color: var(--accent);
+      background: #e7f3ef;
+      color: var(--accent-dark);
+    }
     button {
       min-height: 42px;
       border: 0;
@@ -284,6 +337,30 @@ def web_app_html() -> str:
       min-height: 20px;
       margin-top: -4px;
     }
+    .progress-wrap {
+      display: grid;
+      gap: 8px;
+    }
+    .progress-top {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 650;
+    }
+    .progress-track {
+      height: 10px;
+      border-radius: 999px;
+      overflow: hidden;
+      background: #d9e2df;
+    }
+    .progress-fill {
+      width: 0%;
+      height: 100%;
+      background: var(--accent);
+      transition: width 0.35s ease;
+    }
     @media (max-width: 860px) {
       .app { grid-template-columns: 1fr; }
       aside { border-right: 0; border-bottom: 1px solid var(--line); }
@@ -295,7 +372,7 @@ def web_app_html() -> str:
 <body>
   <div class="app">
     <aside>
-      <h1>ADU Rectangle Finder</h1>
+      <h1>ADU Placement Analysis</h1>
       <p class="subtle">Run the parcel-fit solver against local datasets and inspect the generated placement plot.</p>
       <form id="controls">
         <fieldset>
@@ -304,18 +381,26 @@ def web_app_html() -> str:
         </fieldset>
         <fieldset>
           <legend>Search</legend>
+          <div class="mode-options" role="radiogroup" aria-label="Speed and precision">
+            <label><input type="radio" name="search_mode" value="fast">Fast</label>
+            <label><input type="radio" name="search_mode" value="balanced" checked>Balanced</label>
+            <label><input type="radio" name="search_mode" value="detailed">Detailed</label>
+          </div>
           <div class="grid2">
-            <label>Grid step<input name="grid_step" type="number" min="0.01" step="any" value="2.01"></label>
-            <label>Angle precision<input name="angle_precision" type="number" min="0.01" step="any" value="1"></label>
-            <label>Setback<input name="setback" type="number" min="0" step="any" value="5"></label>
-            <label>Building clearance<input name="building_clearance" type="number" min="0" step="any" value="1"></label>
-            <label>Min width<input name="min_width" type="number" min="0" step="any" value="0"></label>
-            <label>Min height<input name="min_height" type="number" min="0" step="any" value="0"></label>
-            <label>Max aspect<input name="max_aspect_ratio" type="number" min="1" step="any" value="3"></label>
-            <label>Candidates<input name="candidates_to_check" type="number" min="1" step="1" value="250"></label>
+            <label>Distance from boundary<input name="setback" type="number" min="0" step="any" value="5"></label>
+            <label>Distance from house<input name="building_clearance" type="number" min="0" step="any" value="1"></label>
           </div>
         </fieldset>
         <button id="run" type="submit">Run Analysis</button>
+        <div id="progressWrap" class="progress-wrap" hidden>
+          <div class="progress-top">
+            <span id="progressLabel">Preparing analysis</span>
+            <span id="progressPct">0%</span>
+          </div>
+          <div class="progress-track" aria-hidden="true">
+            <div id="progressFill" class="progress-fill"></div>
+          </div>
+        </div>
         <div id="error" class="error" role="status"></div>
       </form>
     </aside>
@@ -340,8 +425,39 @@ def web_app_html() -> str:
     const plot = document.querySelector("#plot");
     const placeholder = document.querySelector("#placeholder");
     const log = document.querySelector("#log");
+    const progressWrap = document.querySelector("#progressWrap");
+    const progressFill = document.querySelector("#progressFill");
+    const progressPct = document.querySelector("#progressPct");
+    const progressLabel = document.querySelector("#progressLabel");
 
     const format = value => Number(value || 0).toLocaleString(undefined, { maximumFractionDigits: 1 });
+    let progressTimer = null;
+
+    function setProgress(percent, label) {
+      const value = Math.max(0, Math.min(100, Math.round(percent)));
+      progressFill.style.width = `${value}%`;
+      progressPct.textContent = `${value}% complete`;
+      progressLabel.textContent = label;
+    }
+
+    function startProgress() {
+      progressWrap.hidden = false;
+      setProgress(0, "Parcel 1 of 1");
+    }
+
+    function finishProgress() {
+      if (progressTimer) window.clearInterval(progressTimer);
+      progressTimer = null;
+      progressFill.style.width = "100%";
+      progressPct.textContent = "100% complete";
+    }
+
+    function stopProgress(label) {
+      if (progressTimer) window.clearInterval(progressTimer);
+      progressTimer = null;
+      setProgress(0, label);
+      progressWrap.hidden = true;
+    }
 
     async function loadDatasets() {
       const response = await fetch("/api/datasets");
@@ -365,16 +481,47 @@ def web_app_html() -> str:
       placeholder.hidden = false;
       plot.hidden = true;
       log.hidden = true;
+      startProgress();
 
       const payload = Object.fromEntries(new FormData(form).entries());
       try {
-        const response = await fetch("/api/run", {
+        const response = await fetch("/api/run-stream", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload)
         });
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.error || "Analysis failed.");
+        if (!response.ok) throw new Error("Analysis failed.");
+        if (!response.body) throw new Error("Progress streaming is not available.");
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        let data = null;
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\\n");
+          buffer = lines.pop();
+
+          for (const line of lines) {
+            if (!line.trim()) continue;
+            const message = JSON.parse(line);
+            if (message.type === "progress") {
+              setProgress(
+                message.percent,
+                `Parcel ${message.current} of ${message.total}`
+              );
+            } else if (message.type === "result") {
+              data = message.data;
+            } else if (message.type === "error") {
+              throw new Error(message.error || "Analysis failed.");
+            }
+          }
+        }
+
+        if (!data) throw new Error("Analysis did not return results.");
 
         document.querySelector("#count").textContent = data.feature_count;
         document.querySelector("#total").textContent = format(data.total_area);
@@ -384,10 +531,12 @@ def web_app_html() -> str:
         placeholder.hidden = true;
         log.textContent = data.log.trim();
         log.hidden = false;
+        finishProgress();
       } catch (err) {
         error.textContent = err.message;
         placeholder.textContent = "The analysis did not complete.";
         placeholder.hidden = false;
+        stopProgress("Analysis stopped");
       } finally {
         runButton.disabled = false;
         runButton.textContent = "Run Analysis";
@@ -424,6 +573,10 @@ class AduWebHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def send_stream_event(self, payload: dict) -> None:
+        self.wfile.write(json.dumps(payload).encode("utf-8") + b"\n")
+        self.wfile.flush()
+
     def do_GET(self) -> None:
         path = unquote(urlparse(self.path).path)
         if path == "/":
@@ -442,7 +595,12 @@ class AduWebHandler(BaseHTTPRequestHandler):
         self.send_error(HTTPStatus.NOT_FOUND)
 
     def do_POST(self) -> None:
-        if urlparse(self.path).path != "/api/run":
+        path = urlparse(self.path).path
+        if path == "/api/run-stream":
+            self.handle_run_stream()
+            return
+
+        if path != "/api/run":
             self.send_error(HTTPStatus.NOT_FOUND)
             return
 
@@ -456,6 +614,41 @@ class AduWebHandler(BaseHTTPRequestHandler):
             return
 
         self.send_json(result)
+
+    def handle_run_stream(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length) or b"{}")
+        except Exception as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+        def progress_callback(completed: int, total: int) -> None:
+            if total <= 0:
+                return
+            current = min(max(completed, 1), total)
+            percent = round((completed / total) * 100)
+            self.send_stream_event(
+                {
+                    "type": "progress",
+                    "current": current,
+                    "total": total,
+                    "percent": percent,
+                }
+            )
+
+        try:
+            result = run_web_analysis(payload, progress_callback=progress_callback)
+            self.send_stream_event({"type": "result", "data": result})
+        except Exception as exc:
+            traceback.print_exc()
+            self.send_stream_event({"type": "error", "error": str(exc)})
 
     def serve_local_file(self, filename: str) -> None:
         try:

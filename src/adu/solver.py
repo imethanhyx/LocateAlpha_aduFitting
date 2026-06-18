@@ -58,7 +58,7 @@ def choose_working_crs(parcels: gpd.GeoDataFrame, requested_crs: str | None):
     return parcels.crs
 
 
-def solve(args: argparse.Namespace) -> None:
+def solve(args: argparse.Namespace, progress_callback=None) -> None:
     input_path = resolve_input_path(args.input)
     output_path = resolve_output_path(args.output)
     plot_file = None if args.no_plot_file else resolve_output_path(args.plot_file)
@@ -86,6 +86,9 @@ def solve(args: argparse.Namespace) -> None:
 
     result_rows = []
     buildable_rows = []
+    total_parcels = len(parcels)
+    if progress_callback is not None:
+        progress_callback(0, total_parcels)
 
     for position, (idx, row) in enumerate(parcels.iterrows()):
         parcel_id = row.get("parcel_id", idx)
@@ -147,6 +150,9 @@ def solve(args: argparse.Namespace) -> None:
                     "geometry": rectangle.geometry,
                 }
             )
+
+        if progress_callback is not None:
+            progress_callback(position + 1, total_parcels)
 
     results_gdf = make_geodataframe(
         result_rows,
@@ -213,8 +219,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=1.0,
         help="Required clearance around building/house footprints.",
     )
-    parser.add_argument("--min-width", type=float, default=0.0, help="Minimum ADU rectangle width.")
-    parser.add_argument("--min-height", type=float, default=0.0, help="Minimum ADU rectangle height.")
+    parser.add_argument("--min-width", type=float, default=10.0, help="Minimum ADU rectangle width.")
+    parser.add_argument("--min-height", type=float, default=10.0, help="Minimum ADU rectangle height.")
     parser.add_argument("--max-aspect-ratio", type=float, default=3.0, help="Maximum long side / short side.")
     parser.add_argument(
         "--candidates-to-check",
