@@ -49,6 +49,9 @@ def plot_results(
     plot_file: str | None,
     show_plot: bool,
     plot_dpi: int,
+    adu_facecolor: str = "#1fb897",
+    adu_edgecolor: str = "#075f4c",
+    adu_label: str = "ADU rectangle",
 ) -> None:
     import matplotlib
 
@@ -117,8 +120,8 @@ def plot_results(
                 draw_polygon(
                     ax,
                     poly,
-                    facecolor="#1fb897",
-                    edgecolor="#075f4c",
+                    facecolor=adu_facecolor,
+                    edgecolor=adu_edgecolor,
                     linewidth=1.8,
                     alpha=0.75,
                     zorder=6,
@@ -136,7 +139,7 @@ def plot_results(
                 color="#073b32",
             )
 
-    ax.set_title("Largest ADU Rectangle Results")
+    ax.set_title("ADU Placement Results")
     ax.set_aspect("equal", adjustable="box")
     ax.autoscale(enable=True, axis="both", tight=True)
     ax.axis("off")
@@ -145,7 +148,7 @@ def plot_results(
         plt.Line2D([0], [0], color="#222222", lw=2, label="Parcel"),
         plt.Line2D([0], [0], color="#cfcfcf", lw=6, label="Building footprint"),
         plt.Line2D([0], [0], color="#5d927e", lw=6, alpha=0.6, label="Buildable area after setback"),
-        plt.Line2D([0], [0], color="#1fb897", lw=6, alpha=0.75, label="Best ADU rectangle"),
+        plt.Line2D([0], [0], color=adu_facecolor, lw=6, alpha=0.75, label=adu_label),
     ]
     ax.legend(handles=handles, loc="upper right")
 

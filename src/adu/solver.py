@@ -12,6 +12,7 @@ from src.adu.config import DATA_DIR, DEFAULT_INPUT, DEFAULT_OUTPUT, DEFAULT_PLOT
 from src.adu.geometry import (
     buildable_area,
     candidate_angles,
+    find_fixed_adu_rectangle,
     find_largest_adu_rectangle,
     parse_building_geometry,
 )
@@ -111,15 +112,26 @@ def solve(args: argparse.Namespace, progress_callback=None) -> None:
 
         rectangle = None
         if buildable is not None:
-            rectangle = find_largest_adu_rectangle(
-                buildable=buildable,
-                angles=angles,
-                grid_step=args.grid_step,
-                min_width=args.min_width,
-                min_height=args.min_height,
-                max_aspect_ratio=args.max_aspect_ratio,
-                candidates_to_check=args.candidates_to_check,
-            )
+            fixed_width = getattr(args, "fixed_width", None)
+            fixed_height = getattr(args, "fixed_height", None)
+            if fixed_width is not None and fixed_height is not None:
+                rectangle = find_fixed_adu_rectangle(
+                    buildable=buildable,
+                    angles=angles,
+                    width=fixed_width,
+                    height=fixed_height,
+                    grid_step=args.grid_step,
+                )
+            else:
+                rectangle = find_largest_adu_rectangle(
+                    buildable=buildable,
+                    angles=angles,
+                    grid_step=args.grid_step,
+                    min_width=args.min_width,
+                    min_height=args.min_height,
+                    max_aspect_ratio=args.max_aspect_ratio,
+                    candidates_to_check=args.candidates_to_check,
+                )
 
         if rectangle is None:
             print("  no rectangle found")
@@ -198,6 +210,9 @@ def solve(args: argparse.Namespace, progress_callback=None) -> None:
         plot_file,
         args.show_plot,
         args.plot_dpi,
+        getattr(args, "adu_facecolor", "#1fb897"),
+        getattr(args, "adu_edgecolor", "#075f4c"),
+        getattr(args, "adu_label", "ADU rectangle"),
     )
 
 

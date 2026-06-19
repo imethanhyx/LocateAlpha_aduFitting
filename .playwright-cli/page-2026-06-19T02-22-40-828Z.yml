@@ -1,0 +1,59 @@
+- generic [ref=e2]:
+  - complementary [ref=e3]:
+    - heading "ADU Placement Analysis" [level=1] [ref=e4]
+    - paragraph [ref=e5]: Run the parcel-fit solver against local datasets and inspect the generated placement plot.
+    - generic [ref=e6]:
+      - group "Dataset" [ref=e7]:
+        - generic [ref=e8]: Dataset
+        - generic [ref=e9]:
+          - text: Input file
+          - combobox "Input file" [ref=e10]:
+            - option "adu_sample.txt" [selected]
+            - option "backup.txt"
+            - option "imaginary_parcels_with_house_holes.geojson"
+            - option "parcels.geojson"
+            - option "varied_parcels_with_irregular_house_holes.geojson"
+      - group "Search" [ref=e11]:
+        - generic [ref=e12]: Search
+        - radiogroup "Speed and precision" [ref=e13]:
+          - generic [ref=e14] [cursor=pointer]:
+            - radio "Fast"
+            - text: Fast
+          - generic [ref=e15] [cursor=pointer]:
+            - radio "Balanced" [checked]
+            - text: Balanced
+          - generic [ref=e16] [cursor=pointer]:
+            - radio "Detailed"
+            - text: Detailed
+        - generic [ref=e17]:
+          - generic [ref=e18]:
+            - text: Distance from boundary
+            - spinbutton "Distance from boundary" [ref=e19]: "5"
+          - generic [ref=e20]:
+            - text: Distance from house
+            - spinbutton "Distance from house" [ref=e21]: "1"
+      - button "Run Analysis" [ref=e22] [cursor=pointer]
+      - status [ref=e23]
+  - main [ref=e24]:
+    - region "Result summary" [ref=e25]:
+      - generic [ref=e26]:
+        - generic [ref=e27]: Rectangles
+        - strong [ref=e28]: "0"
+      - generic [ref=e29]:
+        - generic [ref=e30]: Total area
+        - strong [ref=e31]: "0"
+      - generic [ref=e32]:
+        - generic [ref=e33]: Largest
+        - strong [ref=e34]: "0"
+    - region "Parcel map" [ref=e35]:
+      - generic [ref=e36]:
+        - region "Map" [ref=e37]
+        - generic:
+          - generic [ref=e38]:
+            - button "Zoom in" [ref=e39] [cursor=pointer]
+            - button "Zoom out" [ref=e41] [cursor=pointer]
+          - link "Mapbox homepage" [ref=e44] [cursor=pointer]:
+            - /url: https://www.mapbox.com/
+      - generic [ref=e45]: Loading map...
+    - region "Result plot" [ref=e46]:
+      - generic [ref=e47]: Choose a dataset and run the analysis.

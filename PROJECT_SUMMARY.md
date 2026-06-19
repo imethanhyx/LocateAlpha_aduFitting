@@ -81,6 +81,8 @@ User-facing controls:
   - Detailed
 - Distance from boundary
 - Distance from house
+- Mapbox parcel map with parcel and ADU result overlays
+- Parcel-click popup for testing a custom ADU size on one parcel
 
 Technical controls were hidden from users:
 
@@ -184,6 +186,52 @@ Ctrl + C
 
 You only need to restart the server after changing Python code. If only data files change, usually just refresh the page or rerun analysis.
 
+## Mapbox Overlay
+
+The web app includes a Mapbox map panel.
+
+Backend endpoint:
+
+```text
+/api/mapbox-token
+```
+
+The server reads the token from:
+
+```text
+MAPBOX_ACCESS_TOKEN
+```
+
+Start the server with a token like this:
+
+```bash
+MAPBOX_ACCESS_TOKEN="your_token_here" .venv/bin/python main.py --web --port 8765
+```
+
+The frontend loads the selected input file as a parcel overlay from:
+
+```text
+/files/<filename>
+```
+
+After analysis, the ADU result GeoJSON is added as a second overlay.
+
+Important: Mapbox overlays require longitude/latitude GeoJSON. Some sample files use local drawing coordinates, so the app shows a message instead of trying to place those on a real basemap.
+
+The default selected dataset is `adu_sample.txt` because it uses longitude/latitude coordinates and can be clicked on the Mapbox map. Parcels change to a darker green on hover. When a parcel is clicked, the app opens a Mapbox popup anchored to the parcel with an arrow. The user can enter:
+
+- distance from boundary
+- distance from house
+- ADU width
+- ADU length
+
+Submitting the popup analyzes only the selected parcel. The solver first computes the largest possible ADU using the fixed 10x10 minimum, then compares the requested ADU dimensions against that result.
+
+- If the requested ADU fits, the app runs a fixed-dimension placement and displays the entered ADU size on the selected parcel.
+- If the requested ADU does not fit, the app shows a warning message and gives the largest possible ADU dimensions and area for that parcel. This fallback ignores the normal 10x10 minimum so it can report smaller possible rectangles such as 6x9. Fallback ADUs are colored red on the map and in the generated plot.
+
+The result payload includes both `shown_adu` and `best_possible` so the UI can distinguish the fixed entered ADU from the largest possible ADU. The Matplotlib plot title is now neutral (`ADU Placement Results`) because the green rectangle may be either a fixed entered ADU or the largest possible fallback. The raw solver log block at the bottom of the UI was removed.
+
 ## CLI Usage
 
 Bare input filenames are resolved from `data/`.
@@ -218,4 +266,5 @@ Last verified:
 - No browser console errors after the newline fix.
 - `/api/run-stream` returns real progress events.
 - Non-stream `/api/run` still returns valid results.
+- `/api/mapbox-token` returns the configured Mapbox token, or an empty string if not set.
 - `last_working_version.py` was not modified.

@@ -81,23 +81,98 @@ def coerce_int(payload: dict, key: str, default: int, minimum: int | None = None
     return number
 
 
+def mapbox_access_token() -> str:
+    return os.environ.get("MAPBOX_ACCESS_TOKEN", "").strip()
+
+
+def selected_feature_collection(input_path: Path, feature_index) -> dict | None:
+    if feature_index in (None, ""):
+        return None
+
+    try:
+        index = int(feature_index)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Selected parcel index must be a number.") from exc
+
+    data = json.loads(input_path.read_text())
+    features = data.get("features") or []
+    if index < 0 or index >= len(features):
+        raise ValueError("Selected parcel was not found in the input file.")
+
+    return {
+        "type": "FeatureCollection",
+        "name": f"{data.get('name', input_path.stem)}_selected_{index}",
+        "crs": data.get("crs"),
+        "features": [features[index]],
+    }
+
+
+def requested_adu_fit(results: dict, requested_width: float, requested_height: float) -> bool:
+    for feature in results.get("features", []):
+        props = feature.get("properties", {})
+        width = float(props.get("adu_width") or 0)
+        height = float(props.get("adu_height") or 0)
+        if (width >= requested_width and height >= requested_height) or (
+            width >= requested_height and height >= requested_width
+        ):
+            return True
+    return False
+
+
+def best_possible_summary(results: dict) -> dict:
+    features = results.get("features", [])
+    if not features:
+        return {"width": 0.0, "height": 0.0, "area": 0.0}
+
+    best = max(features, key=lambda feature: float(feature.get("properties", {}).get("adu_area") or 0))
+    props = best.get("properties", {})
+    return {
+        "width": float(props.get("adu_width") or 0),
+        "height": float(props.get("adu_height") or 0),
+        "area": float(props.get("adu_area") or 0),
+    }
+
+
+def shown_adu_summary(results: dict) -> dict:
+    return best_possible_summary(results)
+
+
+def solve_web_args(args: argparse.Namespace, progress_callback=None) -> tuple[dict, str, str]:
+    log_buffer = io.StringIO()
+    with contextlib.redirect_stdout(log_buffer):
+        solve(args, progress_callback=progress_callback)
+
+    results = json.loads(Path(args.output).read_text())
+    plot_data = base64.b64encode(Path(args.plot_file).read_bytes()).decode("ascii")
+    return results, plot_data, log_buffer.getvalue()
+
+
 def run_web_analysis(payload: dict, progress_callback=None) -> dict:
     input_path = safe_input_path(str(payload.get("input") or DEFAULT_INPUT))
     mode = str(payload.get("search_mode") or "balanced")
     mode_settings = SEARCH_MODES.get(mode, SEARCH_MODES["balanced"])
+    requested_width = coerce_float(payload, "adu_width", 10.0, minimum=1.0)
+    requested_height = coerce_float(payload, "adu_height", 10.0, minimum=1.0)
 
     with tempfile.TemporaryDirectory(prefix="adu-web-") as temp_dir:
         output_path = Path(temp_dir) / "adu_results.geojson"
         plot_path = Path(temp_dir) / "adu_results.png"
+        selected_input = selected_feature_collection(input_path, payload.get("feature_index"))
+        analysis_input_path = input_path
+        if selected_input is not None:
+            analysis_input_path = Path(temp_dir) / "selected_parcel.geojson"
+            analysis_input_path.write_text(json.dumps(selected_input))
+        use_fixed_dimensions = bool(payload.get("fixed_dimensions")) and selected_input is not None
+
         args = argparse.Namespace(
-            input=str(input_path),
+            input=str(analysis_input_path),
             output=str(output_path),
             grid_step=mode_settings["grid_step"],
             angle_precision=mode_settings["angle_precision"],
             setback=coerce_float(payload, "setback", 5.0, minimum=0.0),
             building_clearance=coerce_float(payload, "building_clearance", 1.0, minimum=0.0),
-            min_width=10.0,
-            min_height=10.0,
+            min_width=0.0 if use_fixed_dimensions else 10.0,
+            min_height=0.0 if use_fixed_dimensions else 10.0,
             max_aspect_ratio=mode_settings["max_aspect_ratio"],
             candidates_to_check=mode_settings["candidates_to_check"],
             plot_file=str(plot_path),
@@ -105,18 +180,58 @@ def run_web_analysis(payload: dict, progress_callback=None) -> dict:
             no_plot_file=False,
             show_plot=False,
             work_crs=payload.get("work_crs") or None,
+            fixed_width=None,
+            fixed_height=None,
+            adu_facecolor="#1fb897",
+            adu_edgecolor="#075f4c",
+            adu_label="ADU rectangle",
         )
 
-        log_buffer = io.StringIO()
-        with contextlib.redirect_stdout(log_buffer):
-            solve(args, progress_callback=progress_callback)
+        largest_results, largest_plot_data, largest_log = solve_web_args(args, progress_callback=progress_callback)
+        best_possible = best_possible_summary(largest_results)
+        fits_requested = requested_adu_fit(largest_results, requested_width, requested_height)
 
-        results = json.loads(output_path.read_text())
+        results = largest_results
+        plot_data = largest_plot_data
+        log_text = largest_log
+        showing_fixed_adu = False
+        result_mode = "largest"
+
+        if use_fixed_dimensions and fits_requested:
+            fixed_output_path = Path(temp_dir) / "fixed_adu_results.geojson"
+            fixed_plot_path = Path(temp_dir) / "fixed_adu_results.png"
+            fixed_args = argparse.Namespace(**{**vars(args)})
+            fixed_args.output = str(fixed_output_path)
+            fixed_args.plot_file = str(fixed_plot_path)
+            fixed_args.fixed_width = requested_width
+            fixed_args.fixed_height = requested_height
+            fixed_args.adu_label = "Entered ADU"
+            fixed_results, fixed_plot_data, fixed_log = solve_web_args(fixed_args)
+            if fixed_results.get("features"):
+                results = fixed_results
+                plot_data = fixed_plot_data
+                log_text = fixed_log
+                showing_fixed_adu = True
+                result_mode = "fixed"
+            else:
+                fits_requested = False
+
+        if use_fixed_dimensions and not fits_requested:
+            fallback_output_path = Path(temp_dir) / "fallback_adu_results.geojson"
+            fallback_plot_path = Path(temp_dir) / "fallback_adu_results.png"
+            fallback_args = argparse.Namespace(**{**vars(args)})
+            fallback_args.output = str(fallback_output_path)
+            fallback_args.plot_file = str(fallback_plot_path)
+            fallback_args.adu_facecolor = "#d94f45"
+            fallback_args.adu_edgecolor = "#8f2119"
+            fallback_args.adu_label = "Fallback ADU rectangle"
+            results, plot_data, log_text = solve_web_args(fallback_args)
+            result_mode = "fallback"
+
         areas = [
             float(feature.get("properties", {}).get("adu_area") or 0)
             for feature in results.get("features", [])
         ]
-        plot_data = base64.b64encode(plot_path.read_bytes()).decode("ascii")
 
     return {
         "input": input_path.name,
@@ -125,7 +240,15 @@ def run_web_analysis(payload: dict, progress_callback=None) -> dict:
         "max_area": max(areas) if areas else 0,
         "results": results,
         "plot_data_url": f"data:image/png;base64,{plot_data}",
-        "log": log_buffer.getvalue(),
+        "log": log_text,
+        "requested_width": requested_width,
+        "requested_height": requested_height,
+        "fits_requested_adu": fits_requested,
+        "showing_fixed_adu": showing_fixed_adu,
+        "result_mode": result_mode,
+        "is_custom_request": use_fixed_dimensions,
+        "best_possible": best_possible,
+        "shown_adu": shown_adu_summary(results),
     }
 
 
@@ -136,6 +259,8 @@ def web_app_html() -> str:
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ADU Placement Analysis</title>
+  <link href="https://api.mapbox.com/mapbox-gl-js/v3.8.0/mapbox-gl.css" rel="stylesheet">
+  <script src="https://api.mapbox.com/mapbox-gl-js/v3.8.0/mapbox-gl.js"></script>
   <style>
     :root {
       color-scheme: light;
@@ -300,6 +425,19 @@ def web_app_html() -> str:
       font-size: 24px;
       line-height: 1;
     }
+    .result-message {
+      border: 1px solid var(--line);
+      border-left: 4px solid var(--accent);
+      border-radius: 8px;
+      background: #fff;
+      color: var(--ink);
+      padding: 12px 14px;
+      font-size: 14px;
+      line-height: 1.4;
+    }
+    .result-message.warning {
+      border-left-color: var(--warning);
+    }
     .viewer {
       min-height: 420px;
       border: 1px solid var(--line);
@@ -308,6 +446,33 @@ def web_app_html() -> str:
       display: grid;
       place-items: center;
       overflow: hidden;
+    }
+    .map-panel {
+      position: relative;
+      min-height: 360px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: #fff;
+      overflow: hidden;
+    }
+    #map {
+      width: 100%;
+      height: 100%;
+      min-height: 360px;
+    }
+    .map-status {
+      position: absolute;
+      left: 12px;
+      bottom: 12px;
+      max-width: calc(100% - 24px);
+      border-radius: 7px;
+      background: rgba(255, 255, 255, 0.94);
+      border: 1px solid var(--line);
+      color: var(--muted);
+      padding: 8px 10px;
+      font-size: 13px;
+      line-height: 1.35;
+      z-index: 2;
     }
     .viewer img {
       display: block;
@@ -320,16 +485,6 @@ def web_app_html() -> str:
       font-size: 15px;
       padding: 24px;
       text-align: center;
-    }
-    .log {
-      background: #111816;
-      color: #d6e9e3;
-      border-radius: 8px;
-      padding: 14px;
-      max-height: 180px;
-      overflow: auto;
-      font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      white-space: pre-wrap;
     }
     .error {
       color: var(--warning);
@@ -360,6 +515,43 @@ def web_app_html() -> str:
       height: 100%;
       background: var(--accent);
       transition: width 0.35s ease;
+    }
+    .parcel-popup .mapboxgl-popup-content {
+      width: 330px;
+      border-radius: 8px;
+      box-shadow: 0 14px 34px rgba(23, 33, 31, 0.22);
+      padding: 16px;
+    }
+    .parcel-popup .mapboxgl-popup-close-button {
+      width: 28px;
+      height: 28px;
+      color: var(--muted);
+      font-size: 20px;
+    }
+    .parcel-popup-form {
+      display: grid;
+      gap: 14px;
+    }
+    .parcel-popup-form h2 {
+      margin: 0;
+      padding-right: 24px;
+      font-size: 18px;
+      letter-spacing: 0;
+    }
+    .parcel-popup-form .grid2 {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .parcel-popup-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 10px;
+    }
+    .secondary {
+      background: #e6ecea;
+      color: var(--ink);
+    }
+    .secondary:hover {
+      background: #d9e2df;
     }
     @media (max-width: 860px) {
       .app { grid-template-columns: 1fr; }
@@ -410,11 +602,15 @@ def web_app_html() -> str:
         <div class="metric"><span>Total area</span><strong id="total">0</strong></div>
         <div class="metric"><span>Largest</span><strong id="largest">0</strong></div>
       </section>
+      <div id="resultMessage" class="result-message" hidden></div>
+      <section class="map-panel" aria-label="Parcel map">
+        <div id="map"></div>
+        <div id="mapStatus" class="map-status">Loading map...</div>
+      </section>
       <section class="viewer" aria-label="Result plot">
         <div id="placeholder" class="placeholder">Choose a dataset and run the analysis.</div>
         <img id="plot" alt="ADU result plot" hidden>
       </section>
-      <pre id="log" class="log" hidden></pre>
     </main>
   </div>
   <script>
@@ -424,14 +620,21 @@ def web_app_html() -> str:
     const error = document.querySelector("#error");
     const plot = document.querySelector("#plot");
     const placeholder = document.querySelector("#placeholder");
-    const log = document.querySelector("#log");
+    const resultMessage = document.querySelector("#resultMessage");
+    const mapStatus = document.querySelector("#mapStatus");
     const progressWrap = document.querySelector("#progressWrap");
     const progressFill = document.querySelector("#progressFill");
     const progressPct = document.querySelector("#progressPct");
     const progressLabel = document.querySelector("#progressLabel");
-
     const format = value => Number(value || 0).toLocaleString(undefined, { maximumFractionDigits: 1 });
     let progressTimer = null;
+    let map = null;
+    let mapLoaded = false;
+    let selectedParcelData = null;
+    let latestResultsData = null;
+    let selectedParcelFeatureIndex = null;
+    let hoveredParcelFeatureIndex = null;
+    let parcelPopup = null;
 
     function setProgress(percent, label) {
       const value = Math.max(0, Math.min(100, Math.round(percent)));
@@ -459,6 +662,281 @@ def web_app_html() -> str:
       progressWrap.hidden = true;
     }
 
+    function emptyFeatureCollection() {
+      return { type: "FeatureCollection", features: [] };
+    }
+
+    function collectCoordinates(geometry, output = []) {
+      if (!geometry) return output;
+      if (geometry.type === "Point") {
+        output.push(geometry.coordinates);
+      } else if (geometry.type === "MultiPoint" || geometry.type === "LineString") {
+        output.push(...geometry.coordinates);
+      } else if (geometry.type === "MultiLineString" || geometry.type === "Polygon") {
+        for (const part of geometry.coordinates) collectCoordinates({ type: "LineString", coordinates: part }, output);
+      } else if (geometry.type === "MultiPolygon") {
+        for (const polygon of geometry.coordinates) {
+          collectCoordinates({ type: "Polygon", coordinates: polygon }, output);
+        }
+      } else if (geometry.type === "GeometryCollection") {
+        for (const item of geometry.geometries || []) collectCoordinates(item, output);
+      }
+      return output;
+    }
+
+    function boundsForGeoJSON(data) {
+      const coordinates = [];
+      for (const feature of data.features || []) collectCoordinates(feature.geometry, coordinates);
+      const valid = coordinates.filter(coord =>
+        Array.isArray(coord) &&
+        coord.length >= 2 &&
+        Number.isFinite(coord[0]) &&
+        Number.isFinite(coord[1]) &&
+        coord[0] >= -180 &&
+        coord[0] <= 180 &&
+        coord[1] >= -90 &&
+        coord[1] <= 90
+      );
+      if (!valid.length) return null;
+      return valid.reduce((bounds, coord) => bounds.extend(coord), new mapboxgl.LngLatBounds(valid[0], valid[0]));
+    }
+
+    function hasLngLatCoordinates(data) {
+      const coordinates = [];
+      for (const feature of data?.features || []) collectCoordinates(feature.geometry, coordinates);
+      return coordinates.some(coord =>
+        Array.isArray(coord) &&
+        coord.length >= 2 &&
+        Number.isFinite(coord[0]) &&
+        Number.isFinite(coord[1]) &&
+        coord[0] >= -180 &&
+        coord[0] <= 180 &&
+        coord[1] >= -90 &&
+        coord[1] <= 90
+      );
+    }
+
+    function setSourceData(name, data) {
+      if (!mapLoaded || !map.getSource(name)) return;
+      map.getSource(name).setData(data || emptyFeatureCollection());
+    }
+
+    function setAduLayerMode(mode) {
+      if (!mapLoaded || !map.getLayer("adu-fill")) return;
+      const isFallback = mode === "fallback";
+      map.setPaintProperty("adu-fill", "fill-color", isFallback ? "#d94f45" : "#1fb897");
+      map.setPaintProperty("adu-line", "line-color", isFallback ? "#8f2119" : "#075f4c");
+      map.setPaintProperty("adu-fill", "fill-opacity", isFallback ? 0.78 : 0.7);
+    }
+
+    function fitMapToData(...collections) {
+      if (!mapLoaded) return;
+      const allFeatures = {
+        type: "FeatureCollection",
+        features: collections.flatMap(data => data?.features || [])
+      };
+      const bounds = boundsForGeoJSON(allFeatures);
+      if (bounds) map.fitBounds(bounds, { padding: 42, duration: 500, maxZoom: 18 });
+    }
+
+    function addFeatureIndexes(data) {
+      if (!data || !Array.isArray(data.features)) return data;
+      data.features = data.features.map((feature, index) => ({
+        ...feature,
+        properties: {
+          ...(feature.properties || {}),
+          _feature_index: index
+        }
+      }));
+      return data;
+    }
+
+    function setHoveredParcel(index) {
+      hoveredParcelFeatureIndex = index;
+      if (!mapLoaded || !map.getLayer("parcel-hover-fill")) return;
+      const filter = Number.isFinite(index)
+        ? ["==", ["get", "_feature_index"], index]
+        : ["==", ["get", "_feature_index"], -1];
+      map.setFilter("parcel-hover-fill", filter);
+      map.setFilter("parcel-hover-line", filter);
+    }
+
+    function openParcelPopup(feature, lngLat) {
+      selectedParcelFeatureIndex = Number(feature.properties?._feature_index);
+      const parcelName = feature.properties?.parcel_id ?? selectedParcelFeatureIndex + 1;
+      if (parcelPopup) parcelPopup.remove();
+      parcelPopup = new mapboxgl.Popup({
+        className: "parcel-popup",
+        closeButton: true,
+        closeOnClick: false,
+        anchor: "bottom"
+      })
+        .setLngLat(lngLat)
+        .setHTML(`
+          <form class="parcel-popup-form">
+            <h2>Parcel ${parcelName}</h2>
+            <div class="grid2">
+              <label>Distance from boundary<input name="setback" type="number" min="0" step="any" value="5"></label>
+              <label>Distance from house<input name="building_clearance" type="number" min="0" step="any" value="1"></label>
+              <label>ADU width<input name="adu_width" type="number" min="1" step="any" value="20"></label>
+              <label>ADU length<input name="adu_height" type="number" min="1" step="any" value="30"></label>
+            </div>
+            <div class="parcel-popup-actions">
+              <button class="secondary" type="button" data-action="cancel">Cancel</button>
+              <button type="submit">Test Fit</button>
+            </div>
+          </form>
+        `)
+        .addTo(map);
+
+      const popupElement = parcelPopup.getElement();
+      popupElement.querySelector('[data-action="cancel"]').addEventListener("click", () => parcelPopup.remove());
+      popupElement.querySelector("form").addEventListener("submit", async event => {
+        event.preventDefault();
+        if (!Number.isFinite(selectedParcelFeatureIndex)) return;
+        const payload = Object.fromEntries(new FormData(event.currentTarget).entries());
+        payload.input = input.value;
+        payload.search_mode = document.querySelector('input[name="search_mode"]:checked')?.value || "balanced";
+        payload.feature_index = selectedParcelFeatureIndex;
+        payload.fixed_dimensions = true;
+        parcelPopup.remove();
+        await runAnalysisPayload(payload);
+      });
+    }
+
+    function addMapLayers() {
+      map.addSource("parcels", { type: "geojson", data: emptyFeatureCollection() });
+      map.addSource("adus", { type: "geojson", data: emptyFeatureCollection() });
+
+      map.addLayer({
+        id: "parcel-fill",
+        type: "fill",
+        source: "parcels",
+        paint: {
+          "fill-color": "#87bfa9",
+          "fill-opacity": 0.28
+        }
+      });
+      map.addLayer({
+        id: "parcel-line",
+        type: "line",
+        source: "parcels",
+        paint: {
+          "line-color": "#1f3d35",
+          "line-width": 2
+        }
+      });
+      map.addLayer({
+        id: "parcel-hover-fill",
+        type: "fill",
+        source: "parcels",
+        filter: ["==", ["get", "_feature_index"], -1],
+        paint: {
+          "fill-color": "#0b5d49",
+          "fill-opacity": 0.58
+        }
+      });
+      map.addLayer({
+        id: "parcel-hover-line",
+        type: "line",
+        source: "parcels",
+        filter: ["==", ["get", "_feature_index"], -1],
+        paint: {
+          "line-color": "#053b2f",
+          "line-width": 3
+        }
+      });
+      map.addLayer({
+        id: "adu-fill",
+        type: "fill",
+        source: "adus",
+        paint: {
+          "fill-color": "#1fb897",
+          "fill-opacity": 0.7
+        }
+      });
+      map.addLayer({
+        id: "adu-line",
+        type: "line",
+        source: "adus",
+        paint: {
+          "line-color": "#075f4c",
+          "line-width": 2.5
+        }
+      });
+
+      map.on("click", "parcel-fill", event => {
+        const feature = event.features && event.features[0];
+        if (feature) openParcelPopup(feature, event.lngLat);
+      });
+      map.on("mousemove", "parcel-fill", event => {
+        map.getCanvas().style.cursor = "pointer";
+        const feature = event.features && event.features[0];
+        if (!feature) return;
+        const index = Number(feature.properties?._feature_index);
+        if (index !== hoveredParcelFeatureIndex) setHoveredParcel(index);
+      });
+      map.on("mouseleave", "parcel-fill", () => {
+        map.getCanvas().style.cursor = "";
+        setHoveredParcel(null);
+      });
+    }
+
+    async function initMap() {
+      if (!window.mapboxgl) {
+        mapStatus.textContent = "Mapbox could not load. Check your internet connection.";
+        return;
+      }
+
+      const response = await fetch("/api/mapbox-token");
+      const data = await response.json();
+      if (!data.token) {
+        mapStatus.textContent = "Set MAPBOX_ACCESS_TOKEN before starting the server to enable the parcel map.";
+        return;
+      }
+
+      mapboxgl.accessToken = data.token;
+      map = new mapboxgl.Map({
+        container: "map",
+        style: "mapbox://styles/mapbox/light-v11",
+        center: [-98, 39],
+        zoom: 3
+      });
+      map.addControl(new mapboxgl.NavigationControl({ showCompass: false }), "top-right");
+      map.on("load", () => {
+        mapLoaded = true;
+        addMapLayers();
+        mapStatus.hidden = true;
+        if (selectedParcelData) {
+          setSourceData("parcels", selectedParcelData);
+          fitMapToData(selectedParcelData);
+        }
+        if (latestResultsData) setSourceData("adus", latestResultsData);
+      });
+      map.on("error", () => {
+        mapStatus.hidden = false;
+        mapStatus.textContent = "Mapbox could not render the map. Check the access token.";
+      });
+    }
+
+    async function loadParcelOverlay() {
+      if (!input.value) return;
+      const response = await fetch(`/files/${encodeURIComponent(input.value)}`);
+      selectedParcelData = addFeatureIndexes(await response.json());
+      latestResultsData = null;
+      if (selectedParcelData && hasLngLatCoordinates(selectedParcelData)) {
+        mapStatus.hidden = true;
+        setSourceData("parcels", selectedParcelData);
+      } else {
+        mapStatus.hidden = false;
+        mapStatus.textContent = "Map overlay requires longitude/latitude GeoJSON. This file uses local drawing coordinates.";
+        setSourceData("parcels", emptyFeatureCollection());
+      }
+      setSourceData("adus", emptyFeatureCollection());
+      setAduLayerMode("largest");
+      fitMapToData(selectedParcelData);
+    }
+
     async function loadDatasets() {
       const response = await fetch("/api/datasets");
       const data = await response.json();
@@ -467,71 +945,124 @@ def web_app_html() -> str:
         const option = document.createElement("option");
         option.value = file;
         option.textContent = file;
-        if (file === "parcels.geojson") option.selected = true;
+        if (file === "adu_sample.txt") option.selected = true;
         input.append(option);
       }
+      await loadParcelOverlay();
     }
 
-    form.addEventListener("submit", async event => {
-      event.preventDefault();
+    input.addEventListener("change", () => {
+      loadParcelOverlay().catch(err => {
+        mapStatus.hidden = false;
+        mapStatus.textContent = err.message;
+      });
+    });
+
+    async function streamAnalysis(payload) {
+      const response = await fetch("/api/run-stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      if (!response.ok) throw new Error("Analysis failed.");
+      if (!response.body) throw new Error("Progress streaming is not available.");
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let data = null;
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\\n");
+        buffer = lines.pop();
+
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const message = JSON.parse(line);
+          if (message.type === "progress") {
+            setProgress(
+              message.percent,
+              `Parcel ${message.current} of ${message.total}`
+            );
+          } else if (message.type === "result") {
+            data = message.data;
+          } else if (message.type === "error") {
+            throw new Error(message.error || "Analysis failed.");
+          }
+        }
+      }
+
+      if (!data) throw new Error("Analysis did not return results.");
+      return data;
+    }
+
+    function largestPossibleText(data) {
+      const best = data.best_possible || {};
+      if (!best.area) return "No ADU placement was found for this parcel.";
+      const width = Number(best.width || 0).toLocaleString(undefined, { maximumFractionDigits: 1 });
+      const height = Number(best.height || 0).toLocaleString(undefined, { maximumFractionDigits: 1 });
+      const area = Number(best.area || 0).toLocaleString(undefined, { maximumFractionDigits: 1 });
+      return `Largest possible ADU: ${width} x ${height}, area ${area}.`;
+    }
+
+    function shownAduText(data) {
+      const shown = data.shown_adu || {};
+      if (!shown.area) return "No ADU placement is shown.";
+      const width = Number(shown.width || 0).toLocaleString(undefined, { maximumFractionDigits: 1 });
+      const height = Number(shown.height || 0).toLocaleString(undefined, { maximumFractionDigits: 1 });
+      const area = Number(shown.area || 0).toLocaleString(undefined, { maximumFractionDigits: 1 });
+      return `Shown ADU: ${width} x ${height}, area ${area}.`;
+    }
+
+    function updateResultMessage(data) {
+      resultMessage.classList.remove("warning");
+      if (data.is_custom_request && data.requested_width && data.requested_height) {
+        const requested = `${data.requested_width} x ${data.requested_height}`;
+        if (data.fits_requested_adu) {
+          resultMessage.textContent = `Requested ADU ${requested} fits. ${shownAduText(data)} ${largestPossibleText(data)}`;
+        } else {
+          resultMessage.textContent = `Requested ADU ${requested} does not fit. ${largestPossibleText(data)}`;
+          resultMessage.classList.add("warning");
+        }
+      } else {
+        resultMessage.textContent = largestPossibleText(data);
+      }
+      resultMessage.hidden = false;
+    }
+
+    function showAnalysisResult(data) {
+      document.querySelector("#count").textContent = data.feature_count;
+      document.querySelector("#total").textContent = format(data.total_area);
+      document.querySelector("#largest").textContent = format(data.max_area);
+      latestResultsData = data.results;
+      if (hasLngLatCoordinates(latestResultsData)) {
+        setAduLayerMode(data.result_mode);
+        setSourceData("adus", latestResultsData);
+        fitMapToData(selectedParcelData, latestResultsData);
+      }
+      plot.src = data.plot_data_url;
+      plot.hidden = false;
+      placeholder.hidden = true;
+      updateResultMessage(data);
+      finishProgress();
+    }
+
+    async function runAnalysisPayload(payload) {
       error.textContent = "";
       runButton.disabled = true;
       runButton.textContent = "Running...";
       placeholder.textContent = "Computing ADU rectangles...";
       placeholder.hidden = false;
       plot.hidden = true;
-      log.hidden = true;
+      resultMessage.hidden = true;
       startProgress();
 
-      const payload = Object.fromEntries(new FormData(form).entries());
       try {
-        const response = await fetch("/api/run-stream", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload)
-        });
-        if (!response.ok) throw new Error("Analysis failed.");
-        if (!response.body) throw new Error("Progress streaming is not available.");
-
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = "";
-        let data = null;
-
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split("\\n");
-          buffer = lines.pop();
-
-          for (const line of lines) {
-            if (!line.trim()) continue;
-            const message = JSON.parse(line);
-            if (message.type === "progress") {
-              setProgress(
-                message.percent,
-                `Parcel ${message.current} of ${message.total}`
-              );
-            } else if (message.type === "result") {
-              data = message.data;
-            } else if (message.type === "error") {
-              throw new Error(message.error || "Analysis failed.");
-            }
-          }
-        }
-
-        if (!data) throw new Error("Analysis did not return results.");
-
-        document.querySelector("#count").textContent = data.feature_count;
-        document.querySelector("#total").textContent = format(data.total_area);
-        document.querySelector("#largest").textContent = format(data.max_area);
-        plot.src = data.plot_data_url;
-        plot.hidden = false;
-        placeholder.hidden = true;
-        log.textContent = data.log.trim();
-        log.hidden = false;
-        finishProgress();
+        const data = await streamAnalysis(payload);
+        showAnalysisResult(data);
       } catch (err) {
         error.textContent = err.message;
         placeholder.textContent = "The analysis did not complete.";
@@ -541,6 +1072,17 @@ def web_app_html() -> str:
         runButton.disabled = false;
         runButton.textContent = "Run Analysis";
       }
+    }
+
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      const payload = Object.fromEntries(new FormData(form).entries());
+      await runAnalysisPayload(payload);
+    });
+
+    initMap().catch(err => {
+      mapStatus.hidden = false;
+      mapStatus.textContent = err.message;
     });
 
     loadDatasets().catch(err => {
@@ -588,6 +1130,9 @@ class AduWebHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/datasets":
             self.send_json({"files": available_input_files()})
+            return
+        if path == "/api/mapbox-token":
+            self.send_json({"token": mapbox_access_token()})
             return
         if path.startswith("/files/"):
             self.serve_local_file(path.removeprefix("/files/"))
@@ -659,6 +1204,8 @@ class AduWebHandler(BaseHTTPRequestHandler):
 
         body = path.read_bytes()
         content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        if path.suffix.lower() in {".geojson", ".json", ".txt"}:
+            content_type = "application/geo+json"
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))

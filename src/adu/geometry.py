@@ -258,6 +258,90 @@ def largest_rectangle_at_angle(
     )
 
 
+def fixed_axis_aligned_rectangle(
+    geom,
+    width: float,
+    height: float,
+    grid_step: float,
+) -> RectangleResult | None:
+    minx, miny, maxx, maxy = geom.bounds
+    if width <= 0 or height <= 0 or maxx - minx < width or maxy - miny < height:
+        return None
+
+    xs = np.arange(minx, maxx - width + grid_step, grid_step)
+    ys = np.arange(miny, maxy - height + grid_step, grid_step)
+
+    for y in ys:
+        for x in xs:
+            rect = box(x, y, x + width, y + height)
+            if geom.covers(rect):
+                return RectangleResult(
+                    geometry=rect,
+                    area=rect.area,
+                    width=width,
+                    height=height,
+                    angle=0.0,
+                )
+
+    return None
+
+
+def fixed_rectangle_at_angle(
+    buildable,
+    angle: float,
+    width: float,
+    height: float,
+    grid_step: float,
+) -> RectangleResult | None:
+    origin = buildable.centroid
+    rotated = affinity.rotate(buildable, -angle, origin=origin, use_radians=False)
+    rect = fixed_axis_aligned_rectangle(rotated, width, height, grid_step)
+    if rect is None:
+        return None
+
+    rotated_back = affinity.rotate(rect.geometry, angle, origin=origin, use_radians=False)
+    if not is_rectangle(rotated_back) or not buildable.covers(rotated_back):
+        return None
+
+    return RectangleResult(
+        geometry=rotated_back,
+        area=rotated_back.area,
+        width=width,
+        height=height,
+        angle=angle,
+    )
+
+
+def find_fixed_adu_rectangle(
+    buildable,
+    angles: list[float],
+    width: float,
+    height: float,
+    grid_step: float,
+) -> RectangleResult | None:
+    buildable = clean_geometry(buildable)
+    if buildable is None:
+        return None
+
+    dimensions = [(width, height)]
+    if abs(width - height) > 1e-9:
+        dimensions.append((height, width))
+
+    for angle in angles:
+        for rect_width, rect_height in dimensions:
+            candidate = fixed_rectangle_at_angle(
+                buildable=buildable,
+                angle=angle,
+                width=rect_width,
+                height=rect_height,
+                grid_step=grid_step,
+            )
+            if candidate is not None:
+                return candidate
+
+    return None
+
+
 def find_largest_adu_rectangle(
     buildable,
     angles: list[float],
@@ -288,4 +372,3 @@ def find_largest_adu_rectangle(
             best = candidate
 
     return best
-
