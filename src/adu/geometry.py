@@ -91,7 +91,13 @@ def parse_building_geometry(value):
         return None
 
 
-def buildable_area(parcel_geom, building_geom, parcel_setback: float, building_clearance: float):
+def buildable_area(
+    parcel_geom,
+    building_geom,
+    parcel_setback: float,
+    building_clearance: float,
+    blocked_geom=None,
+):
     parcel_geom = clean_geometry(parcel_geom)
     if parcel_geom is None:
         return None
@@ -107,6 +113,10 @@ def buildable_area(parcel_geom, building_geom, parcel_setback: float, building_c
     if building_geom is not None:
         blocked = building_geom.buffer(building_clearance) if building_clearance > 0 else building_geom
         parcel_geom = clean_geometry(parcel_geom.difference(blocked))
+
+    blocked_geom = clean_geometry(blocked_geom)
+    if parcel_geom is not None and blocked_geom is not None:
+        parcel_geom = clean_geometry(parcel_geom.difference(blocked_geom))
 
     return parcel_geom
 

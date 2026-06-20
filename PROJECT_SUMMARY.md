@@ -7,7 +7,7 @@ This project is a local web app for ADU placement analysis. It reads parcel/hous
 The current app runs at:
 
 ```bash
-.venv/bin/python main.py --web --port 8765
+.venv311/bin/python main.py --web --port 8765
 ```
 
 Then open:
@@ -15,6 +15,8 @@ Then open:
 ```text
 http://127.0.0.1:8765/
 ```
+
+The older `.venv` is Python 3.9 and still works for the basic app. SAM 2 requires Python 3.10 or newer, so the SAM-enabled app uses `.venv311`.
 
 ## Important Rule
 
@@ -40,12 +42,17 @@ Internship/
       geometry.py
       plotting.py
       solver.py
+      sam_water.py
+      water.py
       web.py
 
   data/
     adu_sample.txt
     backup.txt
+    auto_water.geojson
+    custom_water.geojson
     parcels.geojson
+    water_sample.geojson
     imaginary_parcels_with_house_holes.geojson
     varied_parcels_with_irregular_house_holes.geojson
 
@@ -60,6 +67,8 @@ Internship/
 - `src/adu/geometry.py`: geometry cleanup and rectangle search algorithm.
 - `src/adu/plotting.py`: Matplotlib plot generation.
 - `src/adu/solver.py`: command-line solving workflow.
+- `src/adu/sam_water.py`: fetches Mapbox satellite imagery and uses SAM 2 plus color filtering to auto-create water polygons.
+- `src/adu/water.py`: loads water/unavailable polygons and converts water-labeled features into blocked geometry.
 - `src/adu/web.py`: local HTTP server, API routes, HTML/CSS/JavaScript UI.
 - `data/`: input parcel files.
 - `output/`: generated result files.
@@ -81,8 +90,10 @@ User-facing controls:
   - Detailed
 - Distance from boundary
 - Distance from house
+- Optional water layer
 - Mapbox parcel map with parcel and ADU result overlays
 - Parcel-click popup for testing a custom ADU size on one parcel
+- Auto Water button for satellite-image water detection with SAM 2
 
 Technical controls were hidden from users:
 
@@ -232,6 +243,64 @@ Submitting the popup analyzes only the selected parcel. The solver first compute
 
 The result payload includes both `shown_adu` and `best_possible` so the UI can distinguish the fixed entered ADU from the largest possible ADU. The Matplotlib plot title is now neutral (`ADU Placement Results`) because the green rectangle may be either a fixed entered ADU or the largest possible fallback. The raw solver log block at the bottom of the UI was removed.
 
+## Water Layer / SAM-Ready Workflow
+
+The app can now treat water as unavailable land.
+
+Current practical workflows:
+
+1. Put a water polygon GeoJSON file in `data/`.
+2. Choose it from the `Water layer` dropdown.
+3. Run the analysis.
+
+Or draw water manually in the map:
+
+1. Click `Draw Water`.
+2. Click around the water boundary on the map.
+3. Click the first point again to finish the polygon.
+4. Click `Save Water`.
+5. The app saves `data/custom_water.geojson` and selects it as the active water layer.
+
+Or auto-generate water from satellite imagery:
+
+1. Click `Auto Water`.
+2. The backend fetches a Mapbox satellite image for the selected parcel area.
+3. SAM 2 segments the image into masks.
+4. The app keeps masks that match water-like color/brightness patterns.
+5. The app saves `data/auto_water.geojson` and selects it as the active water layer.
+
+The water layer is drawn in blue on the Mapbox map and in the generated Matplotlib plot. The solver subtracts water from the buildable area before searching for ADU rectangles.
+
+Important: SAM 2 segments shapes; it does not semantically label "water" by itself. The app combines SAM 2 masks with a water-color filter to decide which masks become water polygons.
+
+Example file:
+
+```text
+data/water_sample.geojson
+data/custom_water.geojson
+data/auto_water.geojson
+```
+
+SAM 2 files:
+
+```text
+.venv311/
+models/checkpoints/sam2.1_hiera_tiny.pt
+src/adu/sam_water.py
+```
+
+The checkpoint is ignored by git because it is large. If it is missing, download it from Meta's official checkpoint URL:
+
+```bash
+curl -L https://dl.fbaipublicfiles.com/segment_anything_2/092824/sam2.1_hiera_tiny.pt -o models/checkpoints/sam2.1_hiera_tiny.pt
+```
+
+CLI example:
+
+```bash
+.venv311/bin/python main.py solve adu_sample.txt water_test.geojson --water-layer data/water_sample.geojson --plot-file water_test.png
+```
+
 ## CLI Usage
 
 Bare input filenames are resolved from `data/`.
@@ -241,7 +310,7 @@ Bare output filenames are written to `output/`.
 Example:
 
 ```bash
-.venv/bin/python main.py solve parcels.geojson cli_test.geojson --grid-step 5
+.venv311/bin/python main.py solve parcels.geojson cli_test.geojson --grid-step 5
 ```
 
 This reads:
@@ -267,4 +336,5 @@ Last verified:
 - `/api/run-stream` returns real progress events.
 - Non-stream `/api/run` still returns valid results.
 - `/api/mapbox-token` returns the configured Mapbox token, or an empty string if not set.
+- `/api/auto-water-layer` fetches Mapbox satellite imagery and returns `auto_water.geojson`.
 - `last_working_version.py` was not modified.

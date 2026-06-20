@@ -10,6 +10,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = PROJECT_ROOT / "data"
 OUTPUT_DIR = PROJECT_ROOT / "output"
+MODEL_DIR = PROJECT_ROOT / "models"
 DEFAULT_INPUT = DATA_DIR / "adu_sample.txt"
 DEFAULT_OUTPUT = OUTPUT_DIR / "adu_results.geojson"
 DEFAULT_PLOT = OUTPUT_DIR / "adu_results.png"

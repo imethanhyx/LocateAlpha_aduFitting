@@ -12,11 +12,13 @@ from src.adu.config import DATA_DIR, DEFAULT_INPUT, DEFAULT_OUTPUT, DEFAULT_PLOT
 from src.adu.geometry import (
     buildable_area,
     candidate_angles,
+    clean_geometry,
     find_fixed_adu_rectangle,
     find_largest_adu_rectangle,
     parse_building_geometry,
 )
 from src.adu.plotting import plot_results
+from src.adu.water import combined_water_geometry, extract_water_from_parcel_properties, load_water_layer
 
 
 def resolve_input_path(path_value) -> Path:
@@ -59,6 +61,14 @@ def choose_working_crs(parcels: gpd.GeoDataFrame, requested_crs: str | None):
     return parcels.crs
 
 
+def clean_intersection(first_geom, second_geom):
+    first_geom = clean_geometry(first_geom)
+    second_geom = clean_geometry(second_geom)
+    if first_geom is None or second_geom is None or not first_geom.intersects(second_geom):
+        return None
+    return clean_geometry(first_geom.intersection(second_geom))
+
+
 def solve(args: argparse.Namespace, progress_callback=None) -> None:
     input_path = resolve_input_path(args.input)
     output_path = resolve_output_path(args.output)
@@ -85,8 +95,16 @@ def solve(args: argparse.Namespace, progress_callback=None) -> None:
     else:
         parcels = source_parcels
 
+    water_layer = load_water_layer(getattr(args, "water_layer", None), source_crs, work_crs)
+    property_water = extract_water_from_parcel_properties(source_parcels, parcels.crs)
+    water_geom = combined_water_geometry(water_layer, property_water)
+    if water_geom is not None:
+        water_area = water_geom.area
+        print(f"Blocking water/unavailable area: {water_area:.2f} square map units.")
+
     result_rows = []
     buildable_rows = []
+    water_rows = []
     total_parcels = len(parcels)
     if progress_callback is not None:
         progress_callback(0, total_parcels)
@@ -96,12 +114,19 @@ def solve(args: argparse.Namespace, progress_callback=None) -> None:
         print(f"Processing parcel {parcel_id}...")
 
         building = buildings.iloc[position] if position < len(buildings) else None
+        parcel_water = None
+        if water_geom is not None:
+            parcel_water = clean_intersection(water_geom, row.geometry)
+            if parcel_water is not None:
+                water_rows.append({"parcel_id": parcel_id, "geometry": parcel_water})
+
         angles = candidate_angles(row.geometry, building, precision=args.angle_precision)
         buildable = buildable_area(
             row.geometry,
             building,
             parcel_setback=args.setback,
             building_clearance=args.building_clearance,
+            blocked_geom=parcel_water,
         )
         if buildable is not None:
             buildable_rows.append({"parcel_id": parcel_id, "geometry": buildable})
@@ -202,11 +227,17 @@ def solve(args: argparse.Namespace, progress_callback=None) -> None:
         parcels.crs,
         ["parcel_id", "geometry"],
     )
+    water_gdf = make_geodataframe(
+        water_rows,
+        parcels.crs,
+        ["parcel_id", "geometry"],
+    )
     plot_results(
         parcels,
         buildings_gdf,
         buildables_gdf,
         results_to_save,
+        water_gdf,
         plot_file,
         args.show_plot,
         args.plot_dpi,
@@ -251,5 +282,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--work-crs",
         default=None,
         help="Projected CRS used for meter-based search. Defaults to estimated local UTM for lat/lon inputs.",
+    )
+    parser.add_argument(
+        "--water-layer",
+        default=None,
+        help="Optional GeoJSON file with water/unavailable polygons to subtract from buildable area.",
     )
     return parser

@@ -46,6 +46,7 @@ def plot_results(
     buildings_gdf,
     buildables_gdf,
     results_gdf,
+    water_gdf,
     plot_file: str | None,
     show_plot: bool,
     plot_dpi: int,
@@ -98,6 +99,19 @@ def plot_results(
                     zorder=5,
                 )
 
+    if water_gdf is not None and not water_gdf.empty:
+        for geom in water_gdf.geometry:
+            for poly in polygon_parts(geom):
+                draw_polygon(
+                    ax,
+                    poly,
+                    facecolor="#4f9fd8",
+                    edgecolor="#1b5f8f",
+                    linewidth=1.2,
+                    alpha=0.72,
+                    zorder=5,
+                )
+
     for geom in parcels_gdf.geometry:
         for poly in polygon_parts(geom):
             exterior_x, exterior_y = poly.exterior.xy
@@ -147,6 +161,7 @@ def plot_results(
     handles = [
         plt.Line2D([0], [0], color="#222222", lw=2, label="Parcel"),
         plt.Line2D([0], [0], color="#cfcfcf", lw=6, label="Building footprint"),
+        plt.Line2D([0], [0], color="#4f9fd8", lw=6, alpha=0.72, label="Water / unavailable area"),
         plt.Line2D([0], [0], color="#5d927e", lw=6, alpha=0.6, label="Buildable area after setback"),
         plt.Line2D([0], [0], color=adu_facecolor, lw=6, alpha=0.75, label=adu_label),
     ]

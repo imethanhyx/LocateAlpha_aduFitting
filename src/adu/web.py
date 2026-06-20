@@ -16,9 +16,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+from shapely.geometry import shape
+
 from src.adu.config import APP_ROOT, DATA_DIR, DEFAULT_INPUT, WEB_INPUT_EXTENSIONS
+from src.adu.sam_water import auto_generate_water
 from src.adu.solver import solve
 
+
+CUSTOM_WATER_FILENAME = "custom_water.geojson"
 
 SEARCH_MODES = {
     "fast": {
@@ -42,12 +47,25 @@ SEARCH_MODES = {
 }
 
 
-def available_input_files() -> list[str]:
+def is_water_filename(filename: str) -> bool:
+    water_words = ("water", "pond", "lake", "river", "stream", "wetland")
+    return any(word in filename.lower() for word in water_words)
+
+
+def available_data_files() -> list[str]:
     files = []
     for path in DATA_DIR.iterdir():
         if path.is_file() and path.suffix.lower() in WEB_INPUT_EXTENSIONS:
             files.append(path.name)
     return sorted(files)
+
+
+def available_input_files() -> list[str]:
+    return [filename for filename in available_data_files() if not is_water_filename(filename)]
+
+
+def available_water_files() -> list[str]:
+    return [filename for filename in available_data_files() if is_water_filename(filename)]
 
 
 def safe_input_path(filename: str) -> Path:
@@ -57,6 +75,50 @@ def safe_input_path(filename: str) -> Path:
     if not candidate.exists():
         raise ValueError(f"Input file not found: {candidate.name}")
     return candidate
+
+
+def optional_layer_path(filename: str | None) -> Path | None:
+    if not filename:
+        return None
+    if filename in {"", "__none__"}:
+        return None
+    return safe_input_path(filename)
+
+
+def save_custom_water_layer(data: dict) -> str:
+    features = data.get("features") or []
+    water_features = []
+
+    for index, feature in enumerate(features):
+        geometry = feature.get("geometry") if isinstance(feature, dict) else None
+        if not geometry or geometry.get("type") not in {"Polygon", "MultiPolygon"}:
+            continue
+        geom = shape(geometry)
+        if geom.is_empty or not geom.is_valid:
+            raise ValueError(f"Drawn water polygon {index + 1} is not valid.")
+        water_features.append(
+            {
+                "type": "Feature",
+                "properties": {
+                    **(feature.get("properties") or {}),
+                    "class": "water",
+                    "source": "manual_draw",
+                },
+                "geometry": geometry,
+            }
+        )
+
+    if not water_features:
+        raise ValueError("Draw at least one water polygon before saving.")
+
+    output = {
+        "type": "FeatureCollection",
+        "name": "custom_water",
+        "features": water_features,
+    }
+    path = DATA_DIR / CUSTOM_WATER_FILENAME
+    path.write_text(json.dumps(output, indent=2), encoding="utf-8")
+    return CUSTOM_WATER_FILENAME
 
 
 def coerce_float(payload: dict, key: str, default: float, minimum: float | None = None) -> float:
@@ -180,6 +242,7 @@ def run_web_analysis(payload: dict, progress_callback=None) -> dict:
             no_plot_file=False,
             show_plot=False,
             work_crs=payload.get("work_crs") or None,
+            water_layer=str(optional_layer_path(payload.get("water_layer")) or "") or None,
             fixed_width=None,
             fixed_height=None,
             adu_facecolor="#1fb897",
@@ -260,7 +323,9 @@ def web_app_html() -> str:
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ADU Placement Analysis</title>
   <link href="https://api.mapbox.com/mapbox-gl-js/v3.8.0/mapbox-gl.css" rel="stylesheet">
+  <link href="https://api.mapbox.com/mapbox-gl-js/plugins/mapbox-gl-draw/v1.5.0/mapbox-gl-draw.css" rel="stylesheet">
   <script src="https://api.mapbox.com/mapbox-gl-js/v3.8.0/mapbox-gl.js"></script>
+  <script src="https://api.mapbox.com/mapbox-gl-js/plugins/mapbox-gl-draw/v1.5.0/mapbox-gl-draw.js"></script>
   <style>
     :root {
       color-scheme: light;
@@ -474,6 +539,35 @@ def web_app_html() -> str:
       line-height: 1.35;
       z-index: 2;
     }
+    .map-tools {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      z-index: 2;
+    }
+    .map-tools button {
+      min-height: 34px;
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      background: rgba(255, 255, 255, 0.96);
+      color: var(--ink);
+      padding: 7px 10px;
+      font-size: 13px;
+      font-weight: 750;
+      box-shadow: 0 6px 18px rgba(23, 33, 31, 0.12);
+    }
+    .map-tools button:hover {
+      background: #e7f3ef;
+      color: var(--accent-dark);
+    }
+    .map-tools button.active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
     .viewer img {
       display: block;
       max-width: 100%;
@@ -570,6 +664,7 @@ def web_app_html() -> str:
         <fieldset>
           <legend>Dataset</legend>
           <label>Input file<select id="input" name="input"></select></label>
+          <label>Water layer<select id="waterLayer" name="water_layer"></select></label>
         </fieldset>
         <fieldset>
           <legend>Search</legend>
@@ -605,6 +700,12 @@ def web_app_html() -> str:
       <div id="resultMessage" class="result-message" hidden></div>
       <section class="map-panel" aria-label="Parcel map">
         <div id="map"></div>
+        <div class="map-tools">
+          <button id="autoWater" type="button">Auto Water</button>
+          <button id="drawWater" type="button">Draw Water</button>
+          <button id="saveWater" type="button" disabled>Save Water</button>
+          <button id="clearWaterDraw" type="button" class="secondary" disabled>Clear</button>
+        </div>
         <div id="mapStatus" class="map-status">Loading map...</div>
       </section>
       <section class="viewer" aria-label="Result plot">
@@ -615,6 +716,7 @@ def web_app_html() -> str:
   </div>
   <script>
     const input = document.querySelector("#input");
+    const waterLayer = document.querySelector("#waterLayer");
     const form = document.querySelector("#controls");
     const runButton = document.querySelector("#run");
     const error = document.querySelector("#error");
@@ -622,6 +724,10 @@ def web_app_html() -> str:
     const placeholder = document.querySelector("#placeholder");
     const resultMessage = document.querySelector("#resultMessage");
     const mapStatus = document.querySelector("#mapStatus");
+    const autoWaterButton = document.querySelector("#autoWater");
+    const drawWaterButton = document.querySelector("#drawWater");
+    const saveWaterButton = document.querySelector("#saveWater");
+    const clearWaterDrawButton = document.querySelector("#clearWaterDraw");
     const progressWrap = document.querySelector("#progressWrap");
     const progressFill = document.querySelector("#progressFill");
     const progressPct = document.querySelector("#progressPct");
@@ -631,10 +737,13 @@ def web_app_html() -> str:
     let map = null;
     let mapLoaded = false;
     let selectedParcelData = null;
+    let selectedWaterData = null;
     let latestResultsData = null;
     let selectedParcelFeatureIndex = null;
     let hoveredParcelFeatureIndex = null;
     let parcelPopup = null;
+    let draw = null;
+    let isDrawingWater = false;
 
     function setProgress(percent, label) {
       const value = Math.max(0, Math.min(100, Math.round(percent)));
@@ -751,6 +860,29 @@ def web_app_html() -> str:
       return data;
     }
 
+    function setMapStatus(message, show = true) {
+      mapStatus.textContent = message;
+      mapStatus.hidden = !show;
+    }
+
+    function updateDrawButtons() {
+      const hasDrawnWater = Boolean(drawnWaterFeatureCollection().features.length);
+      drawWaterButton.classList.toggle("active", isDrawingWater);
+      saveWaterButton.disabled = isDrawingWater || !hasDrawnWater;
+      clearWaterDrawButton.disabled = !isDrawingWater && !hasDrawnWater;
+    }
+
+    function drawnWaterFeatureCollection() {
+      if (!draw) return emptyFeatureCollection();
+      const data = draw.getAll();
+      return {
+        type: "FeatureCollection",
+        features: (data.features || []).filter(feature =>
+          feature.geometry?.type === "Polygon" || feature.geometry?.type === "MultiPolygon"
+        )
+      };
+    }
+
     function setHoveredParcel(index) {
       hoveredParcelFeatureIndex = index;
       if (!mapLoaded || !map.getLayer("parcel-hover-fill")) return;
@@ -806,6 +938,7 @@ def web_app_html() -> str:
 
     function addMapLayers() {
       map.addSource("parcels", { type: "geojson", data: emptyFeatureCollection() });
+      map.addSource("water", { type: "geojson", data: emptyFeatureCollection() });
       map.addSource("adus", { type: "geojson", data: emptyFeatureCollection() });
 
       map.addLayer({
@@ -823,6 +956,24 @@ def web_app_html() -> str:
         source: "parcels",
         paint: {
           "line-color": "#1f3d35",
+          "line-width": 2
+        }
+      });
+      map.addLayer({
+        id: "water-fill",
+        type: "fill",
+        source: "water",
+        paint: {
+          "fill-color": "#4f9fd8",
+          "fill-opacity": 0.52
+        }
+      });
+      map.addLayer({
+        id: "water-line",
+        type: "line",
+        source: "water",
+        paint: {
+          "line-color": "#1b5f8f",
           "line-width": 2
         }
       });
@@ -866,10 +1017,12 @@ def web_app_html() -> str:
       });
 
       map.on("click", "parcel-fill", event => {
+        if (isDrawingWater) return;
         const feature = event.features && event.features[0];
         if (feature) openParcelPopup(feature, event.lngLat);
       });
       map.on("mousemove", "parcel-fill", event => {
+        if (isDrawingWater) return;
         map.getCanvas().style.cursor = "pointer";
         const feature = event.features && event.features[0];
         if (!feature) return;
@@ -885,6 +1038,10 @@ def web_app_html() -> str:
     async function initMap() {
       if (!window.mapboxgl) {
         mapStatus.textContent = "Mapbox could not load. Check your internet connection.";
+        return;
+      }
+      if (!window.MapboxDraw) {
+        mapStatus.textContent = "Water drawing tools could not load. Check your internet connection.";
         return;
       }
 
@@ -903,6 +1060,23 @@ def web_app_html() -> str:
         zoom: 3
       });
       map.addControl(new mapboxgl.NavigationControl({ showCompass: false }), "top-right");
+      draw = new MapboxDraw({
+        displayControlsDefault: false,
+        controls: {
+          polygon: true,
+          trash: true
+        },
+        defaultMode: "simple_select"
+      });
+      map.addControl(draw, "top-right");
+      map.on("draw.create", () => {
+        isDrawingWater = false;
+        updateDrawButtons();
+        setMapStatus("Water area drawn. Save it to use it in analysis.");
+      });
+      map.on("draw.delete", updateDrawButtons);
+      map.on("draw.update", updateDrawButtons);
+      map.on("draw.selectionchange", updateDrawButtons);
       map.on("load", () => {
         mapLoaded = true;
         addMapLayers();
@@ -911,6 +1085,7 @@ def web_app_html() -> str:
           setSourceData("parcels", selectedParcelData);
           fitMapToData(selectedParcelData);
         }
+        if (selectedWaterData) setSourceData("water", selectedWaterData);
         if (latestResultsData) setSourceData("adus", latestResultsData);
       });
       map.on("error", () => {
@@ -934,21 +1109,114 @@ def web_app_html() -> str:
       }
       setSourceData("adus", emptyFeatureCollection());
       setAduLayerMode("largest");
-      fitMapToData(selectedParcelData);
+      await loadWaterOverlay();
+      fitMapToData(selectedParcelData, selectedWaterData);
+    }
+
+    async function loadWaterOverlay() {
+      if (!waterLayer.value || waterLayer.value === "__none__") {
+        selectedWaterData = null;
+        setSourceData("water", emptyFeatureCollection());
+        return;
+      }
+
+      const response = await fetch(`/files/${encodeURIComponent(waterLayer.value)}`);
+      selectedWaterData = await response.json();
+      if (selectedWaterData && hasLngLatCoordinates(selectedWaterData)) {
+        setSourceData("water", selectedWaterData);
+      } else {
+        mapStatus.hidden = false;
+        mapStatus.textContent = "Water overlay requires longitude/latitude GeoJSON. This file uses local drawing coordinates.";
+        setSourceData("water", emptyFeatureCollection());
+      }
     }
 
     async function loadDatasets() {
       const response = await fetch("/api/datasets");
       const data = await response.json();
+      const currentInput = input.value || "adu_sample.txt";
+      const currentWater = waterLayer.value || "__none__";
       input.innerHTML = "";
       for (const file of data.files) {
         const option = document.createElement("option");
         option.value = file;
         option.textContent = file;
-        if (file === "adu_sample.txt") option.selected = true;
+        if (file === currentInput || (!currentInput && file === "adu_sample.txt")) option.selected = true;
         input.append(option);
       }
+      waterLayer.innerHTML = "";
+      const noneOption = document.createElement("option");
+      noneOption.value = "__none__";
+      noneOption.textContent = "None";
+      waterLayer.append(noneOption);
+      for (const file of data.water_files || data.files) {
+        const option = document.createElement("option");
+        option.value = file;
+        option.textContent = file;
+        if (file === currentWater) option.selected = true;
+        waterLayer.append(option);
+      }
       await loadParcelOverlay();
+    }
+
+    async function saveDrawnWater() {
+      const waterData = drawnWaterFeatureCollection();
+      if (!waterData.features.length) {
+        setMapStatus("Draw a water area before saving.");
+        return;
+      }
+
+      saveWaterButton.disabled = true;
+      saveWaterButton.textContent = "Saving...";
+      try {
+        const response = await fetch("/api/save-water-layer", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(waterData)
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || "Water layer was not saved.");
+        await loadDatasets();
+        waterLayer.value = result.filename;
+        await loadWaterOverlay();
+        fitMapToData(selectedParcelData, selectedWaterData);
+        draw.deleteAll();
+        isDrawingWater = false;
+        updateDrawButtons();
+        setMapStatus(`${result.filename} saved and selected.`);
+      } catch (err) {
+        setMapStatus(err.message);
+      } finally {
+        saveWaterButton.textContent = "Save Water";
+        updateDrawButtons();
+      }
+    }
+
+    async function autoDetectWater() {
+      autoWaterButton.disabled = true;
+      autoWaterButton.textContent = "Finding...";
+      setMapStatus("Fetching satellite image and running water detection.");
+      try {
+        const payload = { input: input.value };
+        if (Number.isFinite(selectedParcelFeatureIndex)) payload.feature_index = selectedParcelFeatureIndex;
+        const response = await fetch("/api/auto-water-layer", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || "Auto water detection failed.");
+        await loadDatasets();
+        waterLayer.value = result.filename;
+        await loadWaterOverlay();
+        fitMapToData(selectedParcelData, selectedWaterData);
+        setMapStatus(`${result.message} Method: ${result.method}.`);
+      } catch (err) {
+        setMapStatus(err.message);
+      } finally {
+        autoWaterButton.disabled = false;
+        autoWaterButton.textContent = "Auto Water";
+      }
     }
 
     input.addEventListener("change", () => {
@@ -956,6 +1224,37 @@ def web_app_html() -> str:
         mapStatus.hidden = false;
         mapStatus.textContent = err.message;
       });
+    });
+
+    waterLayer.addEventListener("change", () => {
+      loadWaterOverlay().then(() => fitMapToData(selectedParcelData, selectedWaterData)).catch(err => {
+        mapStatus.hidden = false;
+        mapStatus.textContent = err.message;
+      });
+    });
+
+    autoWaterButton.addEventListener("click", () => {
+      autoDetectWater();
+    });
+
+    drawWaterButton.addEventListener("click", () => {
+      if (!draw) return;
+      isDrawingWater = true;
+      draw.changeMode("draw_polygon");
+      updateDrawButtons();
+      setMapStatus("Click around the water boundary. Click the first point again to finish.");
+    });
+
+    saveWaterButton.addEventListener("click", () => {
+      saveDrawnWater();
+    });
+
+    clearWaterDrawButton.addEventListener("click", () => {
+      if (!draw) return;
+      draw.deleteAll();
+      isDrawingWater = false;
+      updateDrawButtons();
+      setMapStatus("Drawn water area cleared.", false);
     });
 
     async function streamAnalysis(payload) {
@@ -1129,7 +1428,7 @@ class AduWebHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         if path == "/api/datasets":
-            self.send_json({"files": available_input_files()})
+            self.send_json({"files": available_input_files(), "water_files": available_water_files()})
             return
         if path == "/api/mapbox-token":
             self.send_json({"token": mapbox_access_token()})
@@ -1143,6 +1442,12 @@ class AduWebHandler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/api/run-stream":
             self.handle_run_stream()
+            return
+        if path == "/api/save-water-layer":
+            self.handle_save_water_layer()
+            return
+        if path == "/api/auto-water-layer":
+            self.handle_auto_water_layer()
             return
 
         if path != "/api/run":
@@ -1159,6 +1464,42 @@ class AduWebHandler(BaseHTTPRequestHandler):
             return
 
         self.send_json(result)
+
+    def handle_save_water_layer(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length) or b"{}")
+            filename = save_custom_water_layer(payload)
+        except Exception as exc:
+            traceback.print_exc()
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+
+        self.send_json({"filename": filename})
+
+    def handle_auto_water_layer(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length) or b"{}")
+            input_path = safe_input_path(str(payload.get("input") or DEFAULT_INPUT))
+            result = auto_generate_water(
+                input_path=input_path,
+                mapbox_token=mapbox_access_token(),
+                feature_index=payload.get("feature_index"),
+            )
+        except Exception as exc:
+            traceback.print_exc()
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+
+        self.send_json(
+            {
+                "filename": result.filename,
+                "feature_count": result.feature_count,
+                "method": result.method,
+                "message": result.message,
+            }
+        )
 
     def handle_run_stream(self) -> None:
         try:
@@ -1231,5 +1572,5 @@ def build_web_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run the ADU Rectangle Finder web app.")
     parser.add_argument("--web", action="store_true", help="Run the browser-based web app.")
     parser.add_argument("--host", default="127.0.0.1", help="Host interface for the web app.")
-    parser.add_argument("--port", type=int, default=8000, help="Port for the web app.")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8000")), help="Port for the web app.")
     return parser

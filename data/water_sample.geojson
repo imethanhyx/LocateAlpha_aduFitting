@@ -1,0 +1,25 @@
+{
+  "type": "FeatureCollection",
+  "name": "water_sample",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": {
+        "name": "Sample pond",
+        "class": "water"
+      },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [
+          [
+            [-122.010425, 37.362385],
+            [-122.010345, 37.362385],
+            [-122.010345, 37.362315],
+            [-122.010425, 37.362315],
+            [-122.010425, 37.362385]
+          ]
+        ]
+      }
+    }
+  ]
+}
