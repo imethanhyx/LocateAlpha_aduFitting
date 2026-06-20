@@ -1,0 +1,8 @@
+.venv/
+.venv311/
+.playwright-cli/
+models/checkpoints/
+.env
+__pycache__/
+*.pyc
+.DS_Store

@@ -1,0 +1,179 @@
+"""Plot generation for ADU rectangle results."""
+
+from __future__ import annotations
+
+from shapely.geometry import Polygon
+
+from src.adu.geometry import polygon_parts
+
+
+def draw_polygon(
+    ax,
+    poly: Polygon,
+    facecolor: str,
+    edgecolor: str,
+    linewidth: float,
+    alpha: float = 1.0,
+    hole_facecolor: str | None = None,
+    zorder: int = 1,
+) -> None:
+    exterior_x, exterior_y = poly.exterior.xy
+    ax.fill(
+        exterior_x,
+        exterior_y,
+        facecolor=facecolor,
+        edgecolor=edgecolor,
+        linewidth=linewidth,
+        alpha=alpha,
+        zorder=zorder,
+    )
+
+    for hole in poly.interiors:
+        hole_x, hole_y = hole.xy
+        ax.fill(
+            hole_x,
+            hole_y,
+            facecolor=hole_facecolor or "white",
+            edgecolor=edgecolor,
+            linewidth=max(0.8, linewidth * 0.8),
+            alpha=1.0,
+            zorder=zorder + 1,
+        )
+
+
+def plot_results(
+    parcels_gdf,
+    buildings_gdf,
+    buildables_gdf,
+    results_gdf,
+    water_gdf,
+    plot_file: str | None,
+    show_plot: bool,
+    plot_dpi: int,
+    adu_facecolor: str = "#1fb897",
+    adu_edgecolor: str = "#075f4c",
+    adu_label: str = "ADU rectangle",
+) -> None:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, ax = plt.subplots(figsize=(12, 10))
+
+    for geom in parcels_gdf.geometry:
+        for poly in polygon_parts(geom):
+            draw_polygon(
+                ax,
+                poly,
+                facecolor="#f7f1e7",
+                edgecolor="#222222",
+                linewidth=1.5,
+                hole_facecolor="#f7f1e7",
+                zorder=1,
+            )
+
+    if not buildables_gdf.empty:
+        for geom in buildables_gdf.geometry:
+            for poly in polygon_parts(geom):
+                draw_polygon(
+                    ax,
+                    poly,
+                    facecolor="#dcefe8",
+                    edgecolor="#5d927e",
+                    linewidth=0.9,
+                    alpha=0.6,
+                    zorder=2,
+                )
+
+    if not buildings_gdf.empty:
+        for geom in buildings_gdf.geometry:
+            for poly in polygon_parts(geom):
+                draw_polygon(
+                    ax,
+                    poly,
+                    facecolor="#cfcfcf",
+                    edgecolor="#222222",
+                    linewidth=0.9,
+                    alpha=1.0,
+                    zorder=5,
+                )
+
+    if water_gdf is not None and not water_gdf.empty:
+        for geom in water_gdf.geometry:
+            for poly in polygon_parts(geom):
+                draw_polygon(
+                    ax,
+                    poly,
+                    facecolor="#4f9fd8",
+                    edgecolor="#1b5f8f",
+                    linewidth=1.2,
+                    alpha=0.72,
+                    zorder=5,
+                )
+
+    for geom in parcels_gdf.geometry:
+        for poly in polygon_parts(geom):
+            exterior_x, exterior_y = poly.exterior.xy
+            ax.plot(exterior_x, exterior_y, color="#222222", linewidth=1.5, zorder=4)
+            for hole in poly.interiors:
+                hole_x, hole_y = hole.xy
+                ax.fill(
+                    hole_x,
+                    hole_y,
+                    facecolor="#cfcfcf",
+                    edgecolor="#222222",
+                    linewidth=1.2,
+                    alpha=1.0,
+                    zorder=5,
+                )
+
+    if not results_gdf.empty:
+        for geom in results_gdf.geometry:
+            for poly in polygon_parts(geom):
+                draw_polygon(
+                    ax,
+                    poly,
+                    facecolor=adu_facecolor,
+                    edgecolor=adu_edgecolor,
+                    linewidth=1.8,
+                    alpha=0.75,
+                    zorder=6,
+                )
+
+        for _, row in results_gdf.iterrows():
+            centroid = row.geometry.centroid
+            ax.text(
+                centroid.x,
+                centroid.y,
+                f"{row['adu_area']:.0f}",
+                ha="center",
+                va="center",
+                fontsize=8,
+                color="#073b32",
+            )
+
+    ax.set_title("ADU Placement Results")
+    ax.set_aspect("equal", adjustable="box")
+    ax.autoscale(enable=True, axis="both", tight=True)
+    ax.axis("off")
+
+    handles = [
+        plt.Line2D([0], [0], color="#222222", lw=2, label="Parcel"),
+        plt.Line2D([0], [0], color="#cfcfcf", lw=6, label="Building footprint"),
+        plt.Line2D([0], [0], color="#4f9fd8", lw=6, alpha=0.72, label="Water / unavailable area"),
+        plt.Line2D([0], [0], color="#5d927e", lw=6, alpha=0.6, label="Buildable area after setback"),
+        plt.Line2D([0], [0], color=adu_facecolor, lw=6, alpha=0.75, label=adu_label),
+    ]
+    ax.legend(handles=handles, loc="upper right")
+
+    fig.tight_layout()
+
+    if plot_file:
+        fig.savefig(plot_file, dpi=plot_dpi)
+        print(f"Saved plot to {plot_file}")
+
+    if show_plot:
+        plt.show()
+    else:
+        plt.close(fig)

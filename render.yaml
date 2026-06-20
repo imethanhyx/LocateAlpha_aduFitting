@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: adu-placement-analysis
+    env: python
+    plan: starter
+    buildCommand: "pip install -r requirements.txt && python scripts/download_sam_checkpoint.py"
+    startCommand: "python main.py --web --host 0.0.0.0"
+    envVars:
+      - key: MAPBOX_ACCESS_TOKEN
+        sync: false

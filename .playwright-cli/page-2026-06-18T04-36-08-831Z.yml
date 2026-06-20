@@ -1,0 +1,53 @@
+- generic [ref=e2]:
+  - complementary [ref=e3]:
+    - heading "ADU Placement Analysis" [level=1] [ref=e4]
+    - paragraph [ref=e5]: Run the parcel-fit solver against local datasets and inspect the generated placement plot.
+    - generic [ref=e6]:
+      - group "Dataset" [ref=e7]:
+        - generic [ref=e8]: Dataset
+        - generic [ref=e9]:
+          - text: Input file
+          - combobox "Input file" [ref=e10]:
+            - option "adu_sample.txt"
+            - option "backup.txt"
+            - option "imaginary_parcels_with_house_holes.geojson"
+            - option "parcels.geojson" [selected]
+            - option "varied_parcels_with_irregular_house_holes.geojson"
+      - group "Search" [ref=e11]:
+        - generic [ref=e12]: Search
+        - radiogroup "Speed and precision" [ref=e13]:
+          - generic [ref=e14] [cursor=pointer]:
+            - radio "Fast"
+            - text: Fast
+          - generic [ref=e15] [cursor=pointer]:
+            - radio "Balanced" [checked]
+            - text: Balanced
+          - generic [ref=e16] [cursor=pointer]:
+            - radio "Detailed"
+            - text: Detailed
+        - generic [ref=e17]:
+          - generic [ref=e18]:
+            - text: Distance from boundary
+            - spinbutton "Distance from boundary" [ref=e19]: "5"
+          - generic [ref=e20]:
+            - text: Distance from house
+            - spinbutton "Distance from house" [ref=e21]: "1"
+      - button "Run Analysis" [ref=e22] [cursor=pointer]
+      - generic [ref=e24]:
+        - generic [ref=e25]: Preparing analysis
+        - generic [ref=e26]: 0%
+      - status [ref=e28]
+  - main [ref=e29]:
+    - region "Result summary" [ref=e30]:
+      - generic [ref=e31]:
+        - generic [ref=e32]: Rectangles
+        - strong [ref=e33]: "0"
+      - generic [ref=e34]:
+        - generic [ref=e35]: Total area
+        - strong [ref=e36]: "0"
+      - generic [ref=e37]:
+        - generic [ref=e38]: Largest
+        - strong [ref=e39]: "0"
+    - region "Result plot" [ref=e40]:
+      - generic [ref=e41]: Choose a dataset and run the analysis.
+      - img "ADU result plot" [ref=e42]
