@@ -7,6 +7,49 @@ from shapely.geometry import Polygon
 from src.adu.geometry import polygon_parts
 
 
+def draw_legend(ax, items: list[tuple[str, str, float]]) -> None:
+    x = 0.985
+    y = 0.985
+    row_height = 0.034
+    swatch_width = 0.028
+    swatch_height = 0.014
+
+    for index, (label, color, alpha) in enumerate(items):
+        row_y = y - (index * row_height)
+        ax.add_patch(
+            plt_rectangle(
+                (x - 0.28, row_y - swatch_height),
+                swatch_width,
+                swatch_height,
+                transform=ax.transAxes,
+                facecolor=color,
+                edgecolor=color,
+                alpha=alpha,
+                linewidth=1,
+                zorder=20,
+                clip_on=False,
+            )
+        )
+        ax.text(
+            x - 0.245,
+            row_y - swatch_height / 2,
+            label,
+            transform=ax.transAxes,
+            ha="left",
+            va="center",
+            fontsize=9,
+            color="#222222",
+            zorder=21,
+            clip_on=False,
+        )
+
+
+def plt_rectangle(*args, **kwargs):
+    from matplotlib.patches import Rectangle
+
+    return Rectangle(*args, **kwargs)
+
+
 def draw_polygon(
     ax,
     poly: Polygon,
@@ -158,14 +201,16 @@ def plot_results(
     ax.autoscale(enable=True, axis="both", tight=True)
     ax.axis("off")
 
-    handles = [
-        plt.Line2D([0], [0], color="#222222", lw=2, label="Parcel"),
-        plt.Line2D([0], [0], color="#cfcfcf", lw=6, label="Building footprint"),
-        plt.Line2D([0], [0], color="#4f9fd8", lw=6, alpha=0.72, label="Water / unavailable area"),
-        plt.Line2D([0], [0], color="#5d927e", lw=6, alpha=0.6, label="Buildable area after setback"),
-        plt.Line2D([0], [0], color=adu_facecolor, lw=6, alpha=0.75, label=adu_label),
-    ]
-    ax.legend(handles=handles, loc="upper right")
+    draw_legend(
+        ax,
+        [
+            ("Parcel", "#222222", 1.0),
+            ("Building footprint", "#cfcfcf", 1.0),
+            ("Water / unavailable area", "#4f9fd8", 0.72),
+            ("Buildable area after setback", "#5d927e", 0.6),
+            (adu_label, adu_facecolor, 0.75),
+        ],
+    )
 
     fig.tight_layout()
 
