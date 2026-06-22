@@ -50,8 +50,7 @@ def selected_geojson_features(input_path: Path, feature_index=None) -> list[dict
 
 
 def lnglat_bounds(features: list[dict]) -> tuple[float, float, float, float]:
-    geoms = [clean_geometry(shape(feature["geometry"])) for feature in features if feature.get("geometry")]
-    geoms = [geom for geom in geoms if geom is not None]
+    geoms = parcel_geometries(features)
     if not geoms:
         raise ValueError("No parcel geometry was found for satellite analysis.")
 
@@ -60,6 +59,11 @@ def lnglat_bounds(features: list[dict]) -> tuple[float, float, float, float]:
         raise ValueError("Auto water needs longitude/latitude parcel data.")
 
     return square_bounds(minx, miny, maxx, maxy)
+
+
+def parcel_geometries(features: list[dict]) -> list:
+    geoms = [clean_geometry(shape(feature["geometry"])) for feature in features if feature.get("geometry")]
+    return [geom for geom in geoms if geom is not None]
 
 
 def square_bounds(min_lon: float, min_lat: float, max_lon: float, max_lat: float) -> tuple[float, float, float, float]:
@@ -137,9 +141,8 @@ def water_seed_mask(image: Image.Image) -> np.ndarray:
     vegetation = (green > blue + 18) & (green > red + 12) & (hue >= 42) & (hue <= 82)
     warm_roof_or_soil = (red > blue + 15) & (red > green + 8)
     neutral_gray_surface = (saturation < 9) & (np.abs(blue - green) < 7) & (np.abs(green - red) < 7)
-    dark_water = (value < 72) & (saturation < 75) & (blue >= red - 2)
     mask = (
-        blue_green_water | pool_water | muted_pool_water | pale_pool_water | dark_water
+        blue_green_water | pool_water | muted_pool_water | pale_pool_water
     ) & ~vegetation & ~warm_roof_or_soil & ~neutral_gray_surface
     return clean_binary_mask(mask)
 
@@ -227,15 +230,15 @@ def component_has_water_color(component: np.ndarray, rgb: np.ndarray, hsv: np.nd
     cyan_or_blue = blue_green_bias > 7 and green_red_bias > 3
     muted_blue_gray = blue_green_bias > 4 and green_red_bias > 4 and mean_saturation >= 10
     pale_cyan = blue_green_bias > 3.5 and green_red_bias > 2.5 and mean_saturation >= 7 and mean_value >= 105
-    very_dark_water = mean_value < 72 and mean_blue >= mean_red - 3
     likely_vegetation = mean_green > mean_blue + 16 and mean_green > mean_red + 12 and 38 <= mean_hue <= 84
     likely_warm_surface = mean_red > mean_blue + 12 and mean_red > mean_green + 7
     likely_neutral_surface = mean_saturation < 8 and abs(mean_blue - mean_green) < 6 and abs(mean_green - mean_red) < 6
     likely_dark_green_surface = mean_value < 120 and mean_green > mean_blue + 2 and mean_green > mean_red + 12
+    likely_shadow = mean_value < 100
 
-    if likely_vegetation or likely_warm_surface or likely_neutral_surface or likely_dark_green_surface:
+    if likely_vegetation or likely_warm_surface or likely_neutral_surface or likely_dark_green_surface or likely_shadow:
         return False
-    return very_dark_water or (pool_hue and (cyan_or_blue or muted_blue_gray or pale_cyan))
+    return pool_hue and (cyan_or_blue or muted_blue_gray or pale_cyan)
 
 
 def sam_generator():
@@ -318,6 +321,27 @@ def mask_to_polygons(mask: np.ndarray, bounds: tuple[float, float, float, float]
     return polygons
 
 
+def clip_polygons_to_features(polygons: list[Polygon], features: list[dict]) -> list[Polygon]:
+    parcel_parts = parcel_geometries(features)
+    if not parcel_parts:
+        return []
+
+    parcel_area = unary_union(parcel_parts)
+    clipped_polygons = []
+    min_area = parcel_area.area * 0.005
+
+    for polygon in polygons:
+        clipped = clean_geometry(polygon.intersection(parcel_area))
+        if clipped is None or clipped.is_empty:
+            continue
+        parts = getattr(clipped, "geoms", [clipped])
+        for part in parts:
+            if part.geom_type == "Polygon" and part.area > min_area:
+                clipped_polygons.append(part)
+
+    return clipped_polygons
+
+
 def save_polygons(polygons: list[Polygon], filename: str, method: str) -> str:
     features = []
     for poly in polygons:
@@ -342,7 +366,7 @@ def detect_water_polygons(features: list[dict], mapbox_token: str) -> tuple[list
         return [], "color"
 
     mask, method = sam_refined_water_mask(image, seed)
-    return mask_to_polygons(mask, bounds), method
+    return clip_polygons_to_features(mask_to_polygons(mask, bounds), features), method
 
 
 def auto_generate_water(input_path: Path, mapbox_token: str, feature_index=None) -> AutoWaterResult:
