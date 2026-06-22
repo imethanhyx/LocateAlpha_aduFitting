@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import sys
 
+sys.setrecursionlimit(max(sys.getrecursionlimit(), 10000))
+
 from src.adu.solver import build_parser, solve
 from src.adu.web import build_web_parser, run_web_app
 
