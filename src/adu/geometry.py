@@ -10,6 +10,7 @@ import numpy as np
 from shapely import affinity
 from shapely.geometry import GeometryCollection, MultiPolygon, Point, Polygon, box, shape
 from shapely.prepared import prep
+from shapely.validation import make_valid
 
 
 MAX_HEIGHT_WIDTH_RATIO = 3.0
@@ -27,7 +28,11 @@ def clean_geometry(geom):
     if geom is None or geom.is_empty:
         return None
 
-    cleaned = geom.buffer(0)
+    try:
+        cleaned = geom.buffer(0)
+    except RecursionError:
+        cleaned = make_valid(geom)
+
     if cleaned.is_empty:
         return None
 

@@ -9,6 +9,7 @@ import io
 import json
 import mimetypes
 import os
+import sys
 import tempfile
 import traceback
 from http import HTTPStatus
@@ -22,6 +23,8 @@ from src.adu.config import APP_ROOT, DATA_DIR, DEFAULT_INPUT, WEB_INPUT_EXTENSIO
 from src.adu.sam_water import auto_generate_water
 from src.adu.solver import solve
 
+
+sys.setrecursionlimit(max(sys.getrecursionlimit(), 10000))
 
 CUSTOM_WATER_FILENAME = "custom_water.geojson"
 
@@ -145,6 +148,15 @@ def coerce_int(payload: dict, key: str, default: int, minimum: int | None = None
 
 def mapbox_access_token() -> str:
     return os.environ.get("MAPBOX_ACCESS_TOKEN", "").strip()
+
+
+def error_payload(exc: Exception) -> dict:
+    payload = {"error": str(exc)}
+    frames = traceback.extract_tb(exc.__traceback__)
+    if frames:
+        frame = frames[-1]
+        payload["detail"] = f"{Path(frame.filename).name}:{frame.lineno} in {frame.name}"
+    return payload
 
 
 def selected_feature_collection(input_path: Path, feature_index) -> dict | None:
@@ -1334,7 +1346,8 @@ def web_app_html() -> str:
           } else if (message.type === "result") {
             data = message.data;
           } else if (message.type === "error") {
-            throw new Error(message.error || "Analysis failed.");
+            const detail = message.detail ? ` (${message.detail})` : "";
+            throw new Error(`${message.error || "Analysis failed."}${detail}`);
           }
         }
       }
@@ -1508,7 +1521,7 @@ class AduWebHandler(BaseHTTPRequestHandler):
             result = run_web_analysis(payload)
         except Exception as exc:
             traceback.print_exc()
-            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            self.send_json(error_payload(exc), HTTPStatus.BAD_REQUEST)
             return
 
         self.send_json(result)
@@ -1520,7 +1533,7 @@ class AduWebHandler(BaseHTTPRequestHandler):
             filename = save_custom_water_layer(payload)
         except Exception as exc:
             traceback.print_exc()
-            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            self.send_json(error_payload(exc), HTTPStatus.BAD_REQUEST)
             return
 
         self.send_json({"filename": filename})
@@ -1537,7 +1550,7 @@ class AduWebHandler(BaseHTTPRequestHandler):
             )
         except Exception as exc:
             traceback.print_exc()
-            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            self.send_json(error_payload(exc), HTTPStatus.BAD_REQUEST)
             return
 
         self.send_json(
@@ -1582,7 +1595,7 @@ class AduWebHandler(BaseHTTPRequestHandler):
             self.send_stream_event({"type": "result", "data": result})
         except Exception as exc:
             traceback.print_exc()
-            self.send_stream_event({"type": "error", "error": str(exc)})
+            self.send_stream_event({"type": "error", **error_payload(exc)})
 
     def serve_local_file(self, filename: str) -> None:
         try:
