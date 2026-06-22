@@ -123,10 +123,24 @@ def water_seed_mask(image: Image.Image) -> np.ndarray:
         & (saturation >= 12)
         & (saturation <= 170)
     )
+    pale_pool_water = (
+        (hue >= 70)
+        & (hue <= 116)
+        & (saturation >= 7)
+        & (saturation <= 95)
+        & (value >= 105)
+        & (value <= 245)
+        & (blue > red + 4)
+        & (green > red + 3)
+        & (blue >= green - 32)
+    )
     vegetation = (green > blue + 18) & (green > red + 12) & (hue >= 42) & (hue <= 82)
     warm_roof_or_soil = (red > blue + 15) & (red > green + 8)
+    neutral_gray_surface = (saturation < 9) & (np.abs(blue - green) < 7) & (np.abs(green - red) < 7)
     dark_water = (value < 72) & (saturation < 75) & (blue >= red - 2)
-    mask = (blue_green_water | pool_water | muted_pool_water | dark_water) & ~vegetation & ~warm_roof_or_soil
+    mask = (
+        blue_green_water | pool_water | muted_pool_water | pale_pool_water | dark_water
+    ) & ~vegetation & ~warm_roof_or_soil & ~neutral_gray_surface
     return clean_binary_mask(mask)
 
 
@@ -173,7 +187,7 @@ def filtered_seed_components(seed_mask: np.ndarray, image: Image.Image | None = 
 
     for label in range(1, labels_count):
         area = int(stats[label, cv2.CC_STAT_AREA])
-        if area < 22 or area > image_area * 0.10:
+        if area < 22 or area > image_area * 0.45:
             continue
 
         x = int(stats[label, cv2.CC_STAT_LEFT])
@@ -212,13 +226,16 @@ def component_has_water_color(component: np.ndarray, rgb: np.ndarray, hsv: np.nd
     pool_hue = 62 <= mean_hue <= 116
     cyan_or_blue = blue_green_bias > 7 and green_red_bias > 3
     muted_blue_gray = blue_green_bias > 4 and green_red_bias > 4 and mean_saturation >= 10
+    pale_cyan = blue_green_bias > 3.5 and green_red_bias > 2.5 and mean_saturation >= 7 and mean_value >= 105
     very_dark_water = mean_value < 72 and mean_blue >= mean_red - 3
     likely_vegetation = mean_green > mean_blue + 16 and mean_green > mean_red + 12 and 38 <= mean_hue <= 84
     likely_warm_surface = mean_red > mean_blue + 12 and mean_red > mean_green + 7
+    likely_neutral_surface = mean_saturation < 8 and abs(mean_blue - mean_green) < 6 and abs(mean_green - mean_red) < 6
+    likely_dark_green_surface = mean_value < 120 and mean_green > mean_blue + 2 and mean_green > mean_red + 12
 
-    if likely_vegetation or likely_warm_surface:
+    if likely_vegetation or likely_warm_surface or likely_neutral_surface or likely_dark_green_surface:
         return False
-    return very_dark_water or (pool_hue and mean_saturation > 14 and (cyan_or_blue or muted_blue_gray))
+    return very_dark_water or (pool_hue and (cyan_or_blue or muted_blue_gray or pale_cyan))
 
 
 def sam_generator():
