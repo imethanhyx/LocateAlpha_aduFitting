@@ -82,6 +82,12 @@ def parse_building_geometry(value):
     if hasattr(value, "geom_type"):
         return clean_geometry(value)
 
+    if isinstance(value, dict):
+        try:
+            return clean_geometry(shape(value))
+        except (TypeError, ValueError):
+            return None
+
     if not isinstance(value, str) or not value.strip():
         return None
 
