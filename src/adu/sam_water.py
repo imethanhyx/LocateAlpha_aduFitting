@@ -107,15 +107,26 @@ def water_seed_mask(image: Image.Image) -> np.ndarray:
 
     blue_green_water = (blue > red + 8) & (green > red + 3) & (value < 175) & (saturation > 18)
     pool_water = (
-        (hue >= 72)
-        & (hue <= 105)
-        & (saturation > 35)
-        & (value > 105)
-        & (blue > red + 18)
-        & (green > red + 12)
+        (hue >= 66)
+        & (hue <= 112)
+        & (saturation > 22)
+        & (value > 82)
+        & (blue > red + 10)
+        & (green > red + 5)
     )
+    muted_pool_water = (
+        (blue > red + 8)
+        & (green > red + 6)
+        & (blue >= green - 18)
+        & (value >= 72)
+        & (value <= 235)
+        & (saturation >= 12)
+        & (saturation <= 170)
+    )
+    vegetation = (green > blue + 18) & (green > red + 12) & (hue >= 42) & (hue <= 82)
+    warm_roof_or_soil = (red > blue + 15) & (red > green + 8)
     dark_water = (value < 72) & (saturation < 75) & (blue >= red - 2)
-    mask = blue_green_water | pool_water | dark_water
+    mask = (blue_green_water | pool_water | muted_pool_water | dark_water) & ~vegetation & ~warm_roof_or_soil
     return clean_binary_mask(mask)
 
 
@@ -151,16 +162,18 @@ def clean_binary_mask(mask: np.ndarray) -> np.ndarray:
     return cleaned > 0
 
 
-def filtered_seed_components(seed_mask: np.ndarray) -> np.ndarray:
+def filtered_seed_components(seed_mask: np.ndarray, image: Image.Image | None = None) -> np.ndarray:
     import cv2
 
     labels_count, labels, stats, _ = cv2.connectedComponentsWithStats(seed_mask.astype(np.uint8), 8)
     filtered = np.zeros(seed_mask.shape, dtype=bool)
     image_area = seed_mask.shape[0] * seed_mask.shape[1]
+    rgb = np.asarray(image).astype(np.uint8) if image is not None else None
+    hsv = _rgb_to_hsv(rgb) if rgb is not None else None
 
     for label in range(1, labels_count):
         area = int(stats[label, cv2.CC_STAT_AREA])
-        if area < 35 or area > image_area * 0.08:
+        if area < 22 or area > image_area * 0.10:
             continue
 
         x = int(stats[label, cv2.CC_STAT_LEFT])
@@ -171,12 +184,41 @@ def filtered_seed_components(seed_mask: np.ndarray) -> np.ndarray:
             continue
 
         fill_ratio = area / max(width * height, 1)
-        if fill_ratio < 0.18:
+        aspect = max(width, height) / max(min(width, height), 1)
+        if fill_ratio < 0.12 or aspect > 7:
+            continue
+        if rgb is not None and not component_has_water_color(labels == label, rgb, hsv):
             continue
 
         filtered[labels == label] = True
 
     return filtered
+
+
+def component_has_water_color(component: np.ndarray, rgb: np.ndarray, hsv: np.ndarray | None) -> bool:
+    pixels = rgb[component].astype(np.float32)
+    if pixels.size == 0:
+        return False
+
+    mean_red, mean_green, mean_blue = pixels.mean(axis=0)
+    if hsv is not None:
+        hsv_pixels = hsv[component].astype(np.float32)
+        mean_hue, mean_saturation, mean_value = hsv_pixels.mean(axis=0)
+    else:
+        mean_hue, mean_saturation, mean_value = 0, 0, pixels.max(axis=1).mean()
+
+    blue_green_bias = mean_blue - mean_red
+    green_red_bias = mean_green - mean_red
+    pool_hue = 62 <= mean_hue <= 116
+    cyan_or_blue = blue_green_bias > 7 and green_red_bias > 3
+    muted_blue_gray = blue_green_bias > 4 and green_red_bias > 4 and mean_saturation >= 10
+    very_dark_water = mean_value < 72 and mean_blue >= mean_red - 3
+    likely_vegetation = mean_green > mean_blue + 16 and mean_green > mean_red + 12 and 38 <= mean_hue <= 84
+    likely_warm_surface = mean_red > mean_blue + 12 and mean_red > mean_green + 7
+
+    if likely_vegetation or likely_warm_surface:
+        return False
+    return very_dark_water or (pool_hue and mean_saturation > 14 and (cyan_or_blue or muted_blue_gray))
 
 
 def sam_generator():
@@ -212,7 +254,7 @@ def sam_generator():
 
 def sam_refined_water_mask(image: Image.Image, seed_mask: np.ndarray) -> tuple[np.ndarray, str]:
     generator = sam_generator()
-    seed_components = filtered_seed_components(seed_mask)
+    seed_components = filtered_seed_components(seed_mask, image)
     if generator is None:
         return seed_components, "color fallback"
 

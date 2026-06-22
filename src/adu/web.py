@@ -559,6 +559,17 @@ def web_app_html() -> str:
       font-weight: 750;
       box-shadow: 0 6px 18px rgba(23, 33, 31, 0.12);
     }
+    .map-tools select {
+      min-height: 34px;
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      background: rgba(255, 255, 255, 0.96);
+      color: var(--ink);
+      padding: 7px 28px 7px 10px;
+      font-size: 13px;
+      font-weight: 750;
+      box-shadow: 0 6px 18px rgba(23, 33, 31, 0.12);
+    }
     .map-tools button:hover {
       background: #e7f3ef;
       color: var(--accent-dark);
@@ -701,6 +712,10 @@ def web_app_html() -> str:
       <section class="map-panel" aria-label="Parcel map">
         <div id="map"></div>
         <div class="map-tools">
+          <select id="mapStyle" aria-label="Map style">
+            <option value="light">Map</option>
+            <option value="satellite">Satellite</option>
+          </select>
           <button id="autoWater" type="button">Auto Water</button>
           <button id="drawWater" type="button">Draw Water</button>
           <button id="saveWater" type="button" disabled>Save Water</button>
@@ -728,6 +743,11 @@ def web_app_html() -> str:
     const drawWaterButton = document.querySelector("#drawWater");
     const saveWaterButton = document.querySelector("#saveWater");
     const clearWaterDrawButton = document.querySelector("#clearWaterDraw");
+    const mapStyleSelect = document.querySelector("#mapStyle");
+    const mapStyles = {
+      light: "mapbox://styles/mapbox/light-v11",
+      satellite: "mapbox://styles/mapbox/satellite-streets-v12"
+    };
     const progressWrap = document.querySelector("#progressWrap");
     const progressFill = document.querySelector("#progressFill");
     const progressPct = document.querySelector("#progressPct");
@@ -744,6 +764,7 @@ def web_app_html() -> str:
     let parcelPopup = null;
     let draw = null;
     let isDrawingWater = false;
+    let mapParcelInteractionsBound = false;
 
     function setProgress(percent, label) {
       const value = Math.max(0, Math.min(100, Math.round(percent)));
@@ -937,6 +958,9 @@ def web_app_html() -> str:
     }
 
     function addMapLayers() {
+      if (map.getSource("parcels")) {
+        return;
+      }
       map.addSource("parcels", { type: "geojson", data: emptyFeatureCollection() });
       map.addSource("water", { type: "geojson", data: emptyFeatureCollection() });
       map.addSource("adus", { type: "geojson", data: emptyFeatureCollection() });
@@ -1016,23 +1040,44 @@ def web_app_html() -> str:
         }
       });
 
-      map.on("click", "parcel-fill", event => {
-        if (isDrawingWater) return;
-        const feature = event.features && event.features[0];
-        if (feature) openParcelPopup(feature, event.lngLat);
-      });
-      map.on("mousemove", "parcel-fill", event => {
-        if (isDrawingWater) return;
-        map.getCanvas().style.cursor = "pointer";
-        const feature = event.features && event.features[0];
-        if (!feature) return;
-        const index = Number(feature.properties?._feature_index);
-        if (index !== hoveredParcelFeatureIndex) setHoveredParcel(index);
-      });
-      map.on("mouseleave", "parcel-fill", () => {
-        map.getCanvas().style.cursor = "";
-        setHoveredParcel(null);
-      });
+      if (!mapParcelInteractionsBound) {
+        mapParcelInteractionsBound = true;
+        map.on("click", "parcel-fill", event => {
+          if (isDrawingWater) return;
+          const feature = event.features && event.features[0];
+          if (feature) openParcelPopup(feature, event.lngLat);
+        });
+        map.on("mousemove", "parcel-fill", event => {
+          if (isDrawingWater) return;
+          map.getCanvas().style.cursor = "pointer";
+          const feature = event.features && event.features[0];
+          if (!feature) return;
+          const index = Number(feature.properties?._feature_index);
+          if (index !== hoveredParcelFeatureIndex) setHoveredParcel(index);
+        });
+        map.on("mouseleave", "parcel-fill", () => {
+          map.getCanvas().style.cursor = "";
+          setHoveredParcel(null);
+        });
+      }
+    }
+
+    function restoreMapOverlayData() {
+      if (!map || !map.getSource("parcels")) return;
+      setSourceData("parcels", selectedParcelData || emptyFeatureCollection());
+      setSourceData("water", selectedWaterData || emptyFeatureCollection());
+      setSourceData("adus", latestResultsData || emptyFeatureCollection());
+      setHoveredParcel(hoveredParcelFeatureIndex);
+    }
+
+    function refreshCustomMapLayers() {
+      addMapLayers();
+      restoreMapOverlayData();
+    }
+
+    function changeMapStyle(styleName) {
+      if (!map || !mapStyles[styleName]) return;
+      map.setStyle(mapStyles[styleName]);
     }
 
     async function initMap() {
@@ -1055,7 +1100,7 @@ def web_app_html() -> str:
       mapboxgl.accessToken = data.token;
       map = new mapboxgl.Map({
         container: "map",
-        style: "mapbox://styles/mapbox/light-v11",
+        style: mapStyles[mapStyleSelect.value] || mapStyles.light,
         center: [-98, 39],
         zoom: 3
       });
@@ -1077,16 +1122,10 @@ def web_app_html() -> str:
       map.on("draw.delete", updateDrawButtons);
       map.on("draw.update", updateDrawButtons);
       map.on("draw.selectionchange", updateDrawButtons);
-      map.on("load", () => {
+      map.on("style.load", () => {
         mapLoaded = true;
-        addMapLayers();
+        refreshCustomMapLayers();
         mapStatus.hidden = true;
-        if (selectedParcelData) {
-          setSourceData("parcels", selectedParcelData);
-          fitMapToData(selectedParcelData);
-        }
-        if (selectedWaterData) setSourceData("water", selectedWaterData);
-        if (latestResultsData) setSourceData("adus", latestResultsData);
       });
       map.on("error", () => {
         mapStatus.hidden = false;
@@ -1231,6 +1270,10 @@ def web_app_html() -> str:
         mapStatus.hidden = false;
         mapStatus.textContent = err.message;
       });
+    });
+
+    mapStyleSelect.addEventListener("change", () => {
+      changeMapStyle(mapStyleSelect.value);
     });
 
     autoWaterButton.addEventListener("click", () => {
