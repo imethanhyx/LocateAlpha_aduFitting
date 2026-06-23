@@ -1434,9 +1434,6 @@ def web_app_html() -> str:
     form.addEventListener("submit", async event => {
       event.preventDefault();
       const payload = Object.fromEntries(new FormData(form).entries());
-      if (Number.isFinite(selectedParcelFeatureIndex)) {
-        payload.feature_index = selectedParcelFeatureIndex;
-      }
       await runAnalysisPayload(payload);
     });
 
