@@ -7,7 +7,7 @@ This project is a local web app for ADU placement analysis. It reads parcel/hous
 The current app runs at:
 
 ```bash
-.venv311/bin/python main.py --web --port 8765
+MAPBOX_ACCESS_TOKEN="your_token_here" .venv311/bin/python main.py --web --port 8765
 ```
 
 Then open:
@@ -180,7 +180,7 @@ so the progress bar is hidden until analysis starts.
 Start web app:
 
 ```bash
-.venv/bin/python main.py --web --port 8765
+MAPBOX_ACCESS_TOKEN="your_token_here" .venv311/bin/python main.py --web --port 8765
 ```
 
 Open:
@@ -213,10 +213,10 @@ The server reads the token from:
 MAPBOX_ACCESS_TOKEN
 ```
 
-Start the server with a token like this:
+Always start the web server with a token so the Mapbox parcel map and Auto Water features work:
 
 ```bash
-MAPBOX_ACCESS_TOKEN="your_token_here" .venv/bin/python main.py --web --port 8765
+MAPBOX_ACCESS_TOKEN="your_token_here" .venv311/bin/python main.py --web --port 8765
 ```
 
 The frontend loads the selected input file as a parcel overlay from:

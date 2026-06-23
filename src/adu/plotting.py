@@ -8,17 +8,33 @@ from src.adu.geometry import polygon_parts
 
 
 def draw_legend(ax, items: list[tuple[str, str, float]]) -> None:
-    x = 0.985
+    x = 1.02
     y = 0.985
     row_height = 0.034
     swatch_width = 0.028
     swatch_height = 0.014
+    backing_height = row_height * len(items) + 0.018
+
+    ax.add_patch(
+        plt_rectangle(
+            (x - 0.012, y - backing_height + 0.004),
+            0.275,
+            backing_height,
+            transform=ax.transAxes,
+            facecolor="white",
+            edgecolor="#d9e2df",
+            alpha=0.95,
+            linewidth=0.8,
+            zorder=19,
+            clip_on=False,
+        )
+    )
 
     for index, (label, color, alpha) in enumerate(items):
         row_y = y - (index * row_height)
         ax.add_patch(
             plt_rectangle(
-                (x - 0.28, row_y - swatch_height),
+                (x, row_y - swatch_height),
                 swatch_width,
                 swatch_height,
                 transform=ax.transAxes,
@@ -31,7 +47,7 @@ def draw_legend(ax, items: list[tuple[str, str, float]]) -> None:
             )
         )
         ax.text(
-            x - 0.245,
+            x + 0.035,
             row_y - swatch_height / 2,
             label,
             transform=ax.transAxes,
@@ -201,6 +217,7 @@ def plot_results(
     ax.autoscale(enable=True, axis="both", tight=True)
     ax.axis("off")
 
+    fig.tight_layout(rect=[0, 0, 0.76, 1])
     draw_legend(
         ax,
         [
@@ -211,8 +228,6 @@ def plot_results(
             (adu_label, adu_facecolor, 0.75),
         ],
     )
-
-    fig.tight_layout()
 
     if plot_file:
         fig.savefig(plot_file, dpi=plot_dpi)

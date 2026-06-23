@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import cgi
 import contextlib
 import io
 import json
@@ -27,6 +28,7 @@ from src.adu.solver import solve
 sys.setrecursionlimit(max(sys.getrecursionlimit(), 10000))
 
 CUSTOM_WATER_FILENAME = "custom_water.geojson"
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 
 SEARCH_MODES = {
     "fast": {
@@ -64,7 +66,11 @@ def available_data_files() -> list[str]:
 
 
 def available_input_files() -> list[str]:
-    return [filename for filename in available_data_files() if not is_water_filename(filename)]
+    files = [filename for filename in available_data_files() if not is_water_filename(filename)]
+    default_name = DEFAULT_INPUT.name
+    if default_name in files:
+        return [default_name, *[filename for filename in files if filename != default_name]]
+    return files
 
 
 def available_water_files() -> list[str]:
@@ -78,6 +84,49 @@ def safe_input_path(filename: str) -> Path:
     if not candidate.exists():
         raise ValueError(f"Input file not found: {candidate.name}")
     return candidate
+
+
+def validate_readable_dataset(path: Path, display_name: str | None = None) -> None:
+    name = display_name or path.name
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValueError(f"Could not read {name}. Upload a valid GeoJSON, JSON, or TXT dataset.") from exc
+    if not isinstance(data, dict) or data.get("type") != "FeatureCollection" or not isinstance(data.get("features"), list):
+        raise ValueError(f"{name} must be a GeoJSON FeatureCollection.")
+
+
+def save_uploaded_dataset(file_item) -> str:
+    original_name = Path(getattr(file_item, "filename", "") or "").name
+    if not original_name:
+        raise ValueError("Choose a file to upload.")
+    if Path(original_name).suffix.lower() not in WEB_INPUT_EXTENSIONS:
+        raise ValueError("Upload a GeoJSON, JSON, or TXT data file.")
+
+    content = file_item.file.read(MAX_UPLOAD_BYTES + 1)
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise ValueError("Uploaded file is too large.")
+
+    output_path = (DATA_DIR / original_name).resolve()
+    if output_path.parent != DATA_DIR:
+        raise ValueError("Invalid upload filename.")
+
+    temp_file = tempfile.NamedTemporaryFile(
+        delete=False,
+        dir=DATA_DIR,
+        prefix=".upload-",
+        suffix=output_path.suffix,
+    )
+    temp_path = Path(temp_file.name)
+    try:
+        with temp_file:
+            temp_file.write(content)
+        validate_readable_dataset(temp_path, original_name)
+        temp_path.replace(output_path)
+    except Exception:
+        temp_path.unlink(missing_ok=True)
+        raise
+    return output_path.name
 
 
 def optional_layer_path(filename: str | None) -> Path | None:
@@ -341,46 +390,71 @@ def web_app_html() -> str:
   <style>
     :root {
       color-scheme: light;
-      --bg: #f4f7f6;
-      --panel: #ffffff;
-      --ink: #17211f;
-      --muted: #62716d;
-      --line: #d9e2df;
-      --accent: #12866f;
+      --bg: #edf2ef;
+      --panel: #fffdf8;
+      --panel-strong: #ffffff;
+      --ink: #15201d;
+      --muted: #64726e;
+      --line: #d7e0dc;
+      --line-strong: #bbc9c4;
+      --accent: #0f806a;
       --accent-dark: #075f4c;
+      --accent-soft: #e3f1ec;
+      --blue: #2c6f91;
+      --amber: #b97a32;
       --warning: #9b4d1f;
+      --shadow-sm: 0 8px 22px rgba(21, 32, 29, 0.08);
+      --shadow-md: 0 18px 46px rgba(21, 32, 29, 0.13);
     }
     * { box-sizing: border-box; }
     [hidden] { display: none !important; }
     body {
       margin: 0;
       font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      background: var(--bg);
+      background:
+        linear-gradient(90deg, rgba(21, 32, 29, 0.035) 1px, transparent 1px),
+        linear-gradient(180deg, rgba(21, 32, 29, 0.03) 1px, transparent 1px),
+        var(--bg);
+      background-size: 34px 34px;
       color: var(--ink);
     }
     .app {
       min-height: 100vh;
       display: grid;
-      grid-template-columns: minmax(310px, 390px) minmax(0, 1fr);
+      grid-template-columns: minmax(320px, 398px) minmax(0, 1fr);
     }
     aside {
-      background: var(--panel);
+      position: relative;
+      background:
+        linear-gradient(180deg, rgba(255, 255, 255, 0.96), rgba(255, 253, 248, 0.94)),
+        var(--panel);
       border-right: 1px solid var(--line);
-      padding: 24px;
+      padding: 28px;
       overflow: auto;
+      box-shadow: 12px 0 34px rgba(21, 32, 29, 0.06);
+    }
+    aside::before {
+      content: "";
+      position: absolute;
+      inset: 0 0 auto;
+      height: 4px;
+      background: linear-gradient(90deg, var(--accent), var(--blue), var(--amber));
     }
     main {
       min-width: 0;
-      padding: 24px;
+      padding: 28px;
       display: grid;
       grid-template-rows: auto minmax(0, 1fr) auto;
-      gap: 16px;
+      gap: 18px;
     }
     h1 {
-      margin: 0 0 4px;
-      font-size: 24px;
+      margin: 0 0 24px;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--line);
+      font-size: 27px;
       line-height: 1.15;
       letter-spacing: 0;
+      font-weight: 850;
     }
     .subtle {
       margin: 0 0 22px;
@@ -390,7 +464,7 @@ def web_app_html() -> str:
     }
     form {
       display: grid;
-      gap: 16px;
+      gap: 18px;
     }
     fieldset {
       border: 0;
@@ -399,13 +473,18 @@ def web_app_html() -> str:
       display: grid;
       gap: 12px;
     }
+    fieldset + fieldset {
+      padding-top: 18px;
+      border-top: 1px solid var(--line);
+    }
     legend {
       padding: 0;
-      margin: 0 0 2px;
+      margin: 0 0 4px;
       font-size: 13px;
       color: var(--muted);
       text-transform: uppercase;
       font-weight: 700;
+      letter-spacing: 0;
     }
     label {
       display: grid;
@@ -419,20 +498,76 @@ def web_app_html() -> str:
       min-height: 38px;
       border: 1px solid var(--line);
       border-radius: 7px;
-      background: #fff;
+      background: #fcfdfb;
       padding: 8px 10px;
       color: var(--ink);
       font: inherit;
       font-size: 14px;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.78);
     }
-    input:focus, select:focus {
-      outline: 2px solid rgba(18, 134, 111, 0.22);
+    input:hover, select:hover {
+      border-color: var(--line-strong);
+    }
+    input:focus, select:focus, button:focus-visible {
+      outline: 3px solid rgba(15, 128, 106, 0.18);
+      outline-offset: 1px;
       border-color: var(--accent);
     }
     .grid2 {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 12px;
+    }
+    .upload-row {
+      display: grid;
+      gap: 7px;
+    }
+    .file-picker-button {
+      width: 100%;
+      border: 1px solid var(--line);
+      background:
+        linear-gradient(180deg, #ffffff, #f6faf7);
+      color: var(--ink);
+      padding: 9px 40px 9px 11px;
+      text-align: left;
+      font-weight: 650;
+      position: relative;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .file-picker-button::after {
+      content: "Upload";
+      position: absolute;
+      right: 8px;
+      top: 50%;
+      transform: translateY(-50%);
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      background: var(--accent-soft);
+      color: var(--accent-dark);
+      padding: 2px 7px;
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0;
+    }
+    .file-picker-button:hover {
+      border-color: rgba(15, 128, 106, 0.45);
+      background: #f2faf6;
+      color: var(--accent-dark);
+    }
+    .upload-status {
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.35;
+    }
+    .upload-status:empty {
+      display: none;
+    }
+    .upload-status:not(:empty) {
+      min-height: 18px;
+      margin-top: -4px;
     }
     .mode-options {
       display: grid;
@@ -446,9 +581,14 @@ def web_app_html() -> str:
       min-height: 38px;
       border: 1px solid var(--line);
       border-radius: 7px;
-      background: #fff;
+      background: #fcfdfb;
       cursor: pointer;
       font-size: 14px;
+      transition: border-color 0.16s ease, background 0.16s ease, transform 0.16s ease;
+    }
+    .mode-options label:hover {
+      border-color: var(--line-strong);
+      transform: translateY(-1px);
     }
     .mode-options input {
       position: absolute;
@@ -459,23 +599,31 @@ def web_app_html() -> str:
     }
     .mode-options label:has(input:checked) {
       border-color: var(--accent);
-      background: #e7f3ef;
+      background: var(--accent-soft);
       color: var(--accent-dark);
+      box-shadow: inset 0 0 0 1px rgba(15, 128, 106, 0.16);
     }
     button {
       min-height: 42px;
       border: 0;
       border-radius: 7px;
-      background: var(--accent);
+      background: linear-gradient(180deg, #159077, var(--accent));
       color: white;
       font: inherit;
       font-weight: 750;
       cursor: pointer;
+      box-shadow: 0 10px 22px rgba(15, 128, 106, 0.22);
+      transition: transform 0.16s ease, box-shadow 0.16s ease, background 0.16s ease;
     }
-    button:hover { background: var(--accent-dark); }
+    button:hover {
+      background: linear-gradient(180deg, #0f806a, var(--accent-dark));
+      box-shadow: 0 12px 28px rgba(7, 95, 76, 0.24);
+      transform: translateY(-1px);
+    }
     button:disabled {
       cursor: wait;
       opacity: 0.65;
+      transform: none;
     }
     .metrics {
       display: grid;
@@ -483,11 +631,27 @@ def web_app_html() -> str:
       gap: 12px;
     }
     .metric {
-      background: var(--panel);
+      position: relative;
+      background:
+        linear-gradient(180deg, rgba(255, 255, 255, 0.98), rgba(255, 253, 248, 0.96));
       border: 1px solid var(--line);
       border-radius: 8px;
-      padding: 14px 16px;
-      min-height: 76px;
+      padding: 15px 17px 16px;
+      min-height: 82px;
+      overflow: hidden;
+      box-shadow: var(--shadow-sm);
+    }
+    .metric::before {
+      content: "";
+      position: absolute;
+      inset: 0 auto 0 0;
+      width: 4px;
+      background: var(--accent);
+    }
+    .metric:nth-child(2)::before { background: var(--blue); }
+    .metric:nth-child(3)::before { background: var(--amber); }
+    .metric:hover {
+      border-color: var(--line-strong);
     }
     .metric span {
       display: block;
@@ -499,8 +663,9 @@ def web_app_html() -> str:
     .metric strong {
       display: block;
       margin-top: 8px;
-      font-size: 24px;
+      font-size: 25px;
       line-height: 1;
+      letter-spacing: 0;
     }
     .result-message {
       border: 1px solid var(--line);
@@ -519,10 +684,12 @@ def web_app_html() -> str:
       min-height: 420px;
       border: 1px solid var(--line);
       border-radius: 8px;
-      background: #fff;
+      background:
+        linear-gradient(180deg, rgba(255, 255, 255, 0.94), rgba(248, 251, 249, 0.94));
       display: grid;
       place-items: center;
       overflow: hidden;
+      box-shadow: var(--shadow-sm);
     }
     .map-panel {
       position: relative;
@@ -531,6 +698,7 @@ def web_app_html() -> str:
       border-radius: 8px;
       background: #fff;
       overflow: hidden;
+      box-shadow: var(--shadow-md);
     }
     #map {
       width: 100%;
@@ -550,13 +718,15 @@ def web_app_html() -> str:
       font-size: 13px;
       line-height: 1.35;
       z-index: 2;
+      box-shadow: var(--shadow-sm);
     }
     .map-tools {
       position: absolute;
       top: 12px;
-      left: 12px;
+      right: 56px;
       display: flex;
       flex-wrap: wrap;
+      justify-content: flex-end;
       gap: 8px;
       z-index: 2;
     }
@@ -564,26 +734,28 @@ def web_app_html() -> str:
       min-height: 34px;
       border: 1px solid var(--line);
       border-radius: 7px;
-      background: rgba(255, 255, 255, 0.96);
+      background: rgba(255, 255, 255, 0.94);
       color: var(--ink);
       padding: 7px 10px;
       font-size: 13px;
       font-weight: 750;
       box-shadow: 0 6px 18px rgba(23, 33, 31, 0.12);
+      backdrop-filter: blur(8px);
     }
     .map-tools select {
       min-height: 34px;
       border: 1px solid var(--line);
       border-radius: 7px;
-      background: rgba(255, 255, 255, 0.96);
+      background: rgba(255, 255, 255, 0.94);
       color: var(--ink);
       padding: 7px 28px 7px 10px;
       font-size: 13px;
       font-weight: 750;
       box-shadow: 0 6px 18px rgba(23, 33, 31, 0.12);
+      backdrop-filter: blur(8px);
     }
     .map-tools button:hover {
-      background: #e7f3ef;
+      background: var(--accent-soft);
       color: var(--accent-dark);
     }
     .map-tools button.active {
@@ -596,6 +768,7 @@ def web_app_html() -> str:
       max-width: 100%;
       max-height: calc(100vh - 220px);
       object-fit: contain;
+      background: white;
     }
     .placeholder {
       color: var(--muted);
@@ -622,15 +795,16 @@ def web_app_html() -> str:
       font-weight: 650;
     }
     .progress-track {
-      height: 10px;
+      height: 11px;
       border-radius: 999px;
       overflow: hidden;
-      background: #d9e2df;
+      background: #d7e0dc;
+      box-shadow: inset 0 1px 2px rgba(21, 32, 29, 0.12);
     }
     .progress-fill {
       width: 0%;
       height: 100%;
-      background: var(--accent);
+      background: linear-gradient(90deg, var(--accent), var(--blue));
       transition: width 0.35s ease;
     }
     .parcel-popup .mapboxgl-popup-content {
@@ -666,15 +840,45 @@ def web_app_html() -> str:
     .secondary {
       background: #e6ecea;
       color: var(--ink);
+      box-shadow: none;
     }
     .secondary:hover {
       background: #d9e2df;
+      box-shadow: none;
+    }
+    .mapboxgl-ctrl-group {
+      border-radius: 7px;
+      overflow: hidden;
+      box-shadow: 0 8px 22px rgba(21, 32, 29, 0.14) !important;
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        transition-duration: 0.01ms !important;
+        animation-duration: 0.01ms !important;
+      }
     }
     @media (max-width: 860px) {
       .app { grid-template-columns: 1fr; }
-      aside { border-right: 0; border-bottom: 1px solid var(--line); }
-      main { padding: 16px; }
+      aside {
+        border-right: 0;
+        border-bottom: 1px solid var(--line);
+        padding: 22px;
+      }
+      main { padding: 18px; }
       .metrics { grid-template-columns: 1fr; }
+      .map-tools {
+        left: 12px;
+        right: 54px;
+        justify-content: flex-start;
+      }
+      .map-tools select {
+        flex: 1 1 100%;
+      }
+      .map-tools button {
+        min-height: 32px;
+        padding: 7px 9px;
+        font-size: 12px;
+      }
     }
   </style>
 </head>
@@ -682,11 +886,16 @@ def web_app_html() -> str:
   <div class="app">
     <aside>
       <h1>ADU Placement Analysis</h1>
-      <p class="subtle">Run the parcel-fit solver against local datasets and inspect the generated placement plot.</p>
       <form id="controls">
         <fieldset>
           <legend>Dataset</legend>
-          <label>Input file<select id="input" name="input"></select></label>
+          <label class="upload-row">
+            Input file
+            <button id="inputFileButton" class="file-picker-button" type="button">adu_sample.txt</button>
+            <input id="uploadInput" type="file" accept=".geojson,.json,.txt" hidden>
+            <select id="input" name="input" hidden></select>
+          </label>
+          <div id="uploadStatus" class="upload-status" role="status"></div>
           <label>Water layer<select id="waterLayer" name="water_layer"></select></label>
         </fieldset>
         <fieldset>
@@ -716,9 +925,9 @@ def web_app_html() -> str:
     </aside>
     <main>
       <section class="metrics" aria-label="Result summary">
-        <div class="metric"><span>Rectangles</span><strong id="count">0</strong></div>
-        <div class="metric"><span>Total area</span><strong id="total">0</strong></div>
-        <div class="metric"><span>Largest</span><strong id="largest">0</strong></div>
+        <div class="metric"><span>Units found</span><strong id="count">0</strong></div>
+        <div class="metric"><span>Total area</span><strong id="total">0 sqft</strong></div>
+        <div class="metric"><span>Largest Unit</span><strong id="largest">0 sqft</strong></div>
       </section>
       <div id="resultMessage" class="result-message" hidden></div>
       <section class="map-panel" aria-label="Parcel map">
@@ -743,6 +952,9 @@ def web_app_html() -> str:
   </div>
   <script>
     const input = document.querySelector("#input");
+    const inputFileButton = document.querySelector("#inputFileButton");
+    const uploadInput = document.querySelector("#uploadInput");
+    const uploadStatus = document.querySelector("#uploadStatus");
     const waterLayer = document.querySelector("#waterLayer");
     const form = document.querySelector("#controls");
     const runButton = document.querySelector("#run");
@@ -765,6 +977,7 @@ def web_app_html() -> str:
     const progressPct = document.querySelector("#progressPct");
     const progressLabel = document.querySelector("#progressLabel");
     const format = value => Number(value || 0).toLocaleString(undefined, { maximumFractionDigits: 1 });
+    const formatArea = value => `${format(value)} sqft`;
     let progressTimer = null;
     let map = null;
     let mapLoaded = false;
@@ -1148,6 +1361,7 @@ def web_app_html() -> str:
     async function loadParcelOverlay() {
       if (!input.value) return;
       const response = await fetch(`/files/${encodeURIComponent(input.value)}`);
+      if (!response.ok) throw new Error(`Could not read ${input.value}.`);
       selectedParcelData = addFeatureIndexes(await response.json());
       latestResultsData = null;
       if (selectedParcelData && hasLngLatCoordinates(selectedParcelData)) {
@@ -1182,10 +1396,10 @@ def web_app_html() -> str:
       }
     }
 
-    async function loadDatasets() {
+    async function loadDatasets(preferredInput = "") {
       const response = await fetch("/api/datasets");
       const data = await response.json();
-      const currentInput = input.value || "adu_sample.txt";
+      const currentInput = preferredInput || input.value || "adu_sample.txt";
       const currentWater = waterLayer.value || "__none__";
       input.innerHTML = "";
       for (const file of data.files) {
@@ -1195,6 +1409,7 @@ def web_app_html() -> str:
         if (file === currentInput || (!currentInput && file === "adu_sample.txt")) option.selected = true;
         input.append(option);
       }
+      inputFileButton.textContent = input.value || "adu_sample.txt";
       waterLayer.innerHTML = "";
       const noneOption = document.createElement("option");
       noneOption.value = "__none__";
@@ -1208,6 +1423,34 @@ def web_app_html() -> str:
         waterLayer.append(option);
       }
       await loadParcelOverlay();
+    }
+
+    async function uploadDataset() {
+      const file = uploadInput.files && uploadInput.files[0];
+      if (!file) return;
+
+      uploadStatus.textContent = "Uploading...";
+      error.textContent = "";
+      const formData = new FormData();
+      formData.append("file", file);
+
+      try {
+        const response = await fetch("/api/upload-dataset", {
+          method: "POST",
+          body: formData
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || "Upload failed.");
+        await loadDatasets(result.filename);
+        input.value = result.filename;
+        inputFileButton.textContent = result.filename;
+        uploadStatus.textContent = `${result.filename} uploaded.`;
+      } catch (err) {
+        uploadStatus.textContent = "";
+        error.textContent = err.message;
+      } finally {
+        uploadInput.value = "";
+      }
     }
 
     async function saveDrawnWater() {
@@ -1273,10 +1516,20 @@ def web_app_html() -> str:
     input.addEventListener("change", () => {
       selectedParcelFeatureIndex = null;
       setHoveredParcel(null);
+      inputFileButton.textContent = input.value || "adu_sample.txt";
       loadParcelOverlay().catch(err => {
         mapStatus.hidden = false;
         mapStatus.textContent = err.message;
+        error.textContent = err.message;
       });
+    });
+
+    inputFileButton.addEventListener("click", () => {
+      uploadInput.click();
+    });
+
+    uploadInput.addEventListener("change", () => {
+      uploadDataset();
     });
 
     waterLayer.addEventListener("change", () => {
@@ -1362,7 +1615,7 @@ def web_app_html() -> str:
       const width = Number(best.width || 0).toLocaleString(undefined, { maximumFractionDigits: 1 });
       const height = Number(best.height || 0).toLocaleString(undefined, { maximumFractionDigits: 1 });
       const area = Number(best.area || 0).toLocaleString(undefined, { maximumFractionDigits: 1 });
-      return `Largest possible ADU: ${width} x ${height}, area ${area}.`;
+      return `Largest Unit: ${width} x ${height}, area ${area} sqft.`;
     }
 
     function shownAduText(data) {
@@ -1371,7 +1624,7 @@ def web_app_html() -> str:
       const width = Number(shown.width || 0).toLocaleString(undefined, { maximumFractionDigits: 1 });
       const height = Number(shown.height || 0).toLocaleString(undefined, { maximumFractionDigits: 1 });
       const area = Number(shown.area || 0).toLocaleString(undefined, { maximumFractionDigits: 1 });
-      return `Shown ADU: ${width} x ${height}, area ${area}.`;
+      return `Shown ADU: ${width} x ${height}, area ${area} sqft.`;
     }
 
     function updateResultMessage(data) {
@@ -1385,15 +1638,17 @@ def web_app_html() -> str:
           resultMessage.classList.add("warning");
         }
       } else {
-        resultMessage.textContent = largestPossibleText(data);
+        resultMessage.textContent = "";
+        resultMessage.hidden = true;
+        return;
       }
       resultMessage.hidden = false;
     }
 
     function showAnalysisResult(data) {
       document.querySelector("#count").textContent = data.feature_count;
-      document.querySelector("#total").textContent = format(data.total_area);
-      document.querySelector("#largest").textContent = format(data.max_area);
+      document.querySelector("#total").textContent = formatArea(data.total_area);
+      document.querySelector("#largest").textContent = formatArea(data.max_area);
       latestResultsData = data.results;
       if (hasLngLatCoordinates(latestResultsData)) {
         setAduLayerMode(data.result_mode);
@@ -1411,7 +1666,7 @@ def web_app_html() -> str:
       error.textContent = "";
       runButton.disabled = true;
       runButton.textContent = "Running...";
-      placeholder.textContent = "Computing ADU rectangles...";
+      placeholder.textContent = "Computing ADU placements...";
       placeholder.hidden = false;
       plot.hidden = true;
       resultMessage.hidden = true;
@@ -1507,6 +1762,9 @@ class AduWebHandler(BaseHTTPRequestHandler):
         if path == "/api/auto-water-layer":
             self.handle_auto_water_layer()
             return
+        if path == "/api/upload-dataset":
+            self.handle_upload_dataset()
+            return
 
         if path != "/api/run":
             self.send_error(HTTPStatus.NOT_FOUND)
@@ -1558,6 +1816,33 @@ class AduWebHandler(BaseHTTPRequestHandler):
                 "message": result.message,
             }
         )
+
+    def handle_upload_dataset(self) -> None:
+        try:
+            content_type = self.headers.get("Content-Type", "")
+            if not content_type.startswith("multipart/form-data"):
+                raise ValueError("Upload must use multipart form data.")
+            form = cgi.FieldStorage(
+                fp=self.rfile,
+                headers=self.headers,
+                environ={
+                    "REQUEST_METHOD": "POST",
+                    "CONTENT_TYPE": content_type,
+                },
+            )
+            file_item = form["file"] if "file" in form else None
+            if file_item is None or not getattr(file_item, "filename", ""):
+                raise ValueError("Choose a file to upload.")
+            filename = save_uploaded_dataset(file_item)
+        except ValueError as exc:
+            self.send_json(error_payload(exc), HTTPStatus.BAD_REQUEST)
+            return
+        except Exception as exc:
+            traceback.print_exc()
+            self.send_json(error_payload(exc), HTTPStatus.BAD_REQUEST)
+            return
+
+        self.send_json({"filename": filename})
 
     def handle_run_stream(self) -> None:
         try:
