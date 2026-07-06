@@ -33,6 +33,8 @@ GEOSAM_ZOOM = int(os.environ.get("ADU_GEOSAM_ZOOM", "18"))
 GEOSAM_THRESHOLD = float(os.environ.get("ADU_GEOSAM_THRESHOLD", "0.35"))
 GEOSAM_MIN_AREA_M2 = float(os.environ.get("ADU_GEOSAM_MIN_AREA_M2", "2"))
 GEOSAM_MAX_VIEW_DEGREES = float(os.environ.get("ADU_GEOSAM_MAX_VIEW_DEGREES", "0.006"))
+WATER_BATCH_MAX_VIEW_DEGREES = float(os.environ.get("ADU_WATER_BATCH_MAX_VIEW_DEGREES", str(GEOSAM_MAX_VIEW_DEGREES)))
+WATER_BATCH_MAX_FEATURES = int(os.environ.get("ADU_WATER_BATCH_MAX_FEATURES", "12"))
 WATER_BACKEND = os.environ.get("ADU_WATER_BACKEND", "local").strip().lower()
 WATER_ENDPOINT = os.environ.get("ADU_WATER_ENDPOINT", "").strip()
 WATER_API_KEY = os.environ.get("ADU_WATER_API_KEY", "").strip()
@@ -84,6 +86,13 @@ def parcel_geometries(features: list[dict]) -> list:
     return [geom for geom in geoms if geom is not None]
 
 
+def feature_geometry(feature: dict):
+    geometry = feature.get("geometry")
+    if not geometry:
+        return None
+    return clean_geometry(shape(geometry))
+
+
 def square_bounds(min_lon: float, min_lat: float, max_lon: float, max_lat: float) -> tuple[float, float, float, float]:
     center_lat = (min_lat + max_lat) / 2
     lon_scale = max(math.cos(math.radians(center_lat)), 0.2)
@@ -98,6 +107,90 @@ def square_bounds(min_lon: float, min_lat: float, max_lon: float, max_lat: float
     half_lat = size / 2
     center_lon = (min_lon + max_lon) / 2
     return center_lon - half_lon, center_lat - half_lat, center_lon + half_lon, center_lat + half_lat
+
+
+def bounds_view_size(bounds: tuple[float, float, float, float]) -> float:
+    return max(bounds[2] - bounds[0], bounds[3] - bounds[1])
+
+
+def square_bounds_from_raw(raw_bounds: tuple[float, float, float, float]) -> tuple[float, float, float, float]:
+    minx, miny, maxx, maxy = raw_bounds
+    return square_bounds(minx, miny, maxx, maxy)
+
+
+def combine_raw_bounds(
+    first: tuple[float, float, float, float],
+    second: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
+    return (
+        min(first[0], second[0]),
+        min(first[1], second[1]),
+        max(first[2], second[2]),
+        max(first[3], second[3]),
+    )
+
+
+def raw_bounds_can_batch(raw_bounds: tuple[float, float, float, float]) -> bool:
+    return bounds_view_size(square_bounds_from_raw(raw_bounds)) <= WATER_BATCH_MAX_VIEW_DEGREES
+
+
+def spatial_feature_batches(features: list[dict]) -> list[list[dict]]:
+    if WATER_BATCH_MAX_FEATURES <= 1:
+        return [[feature] for feature in features]
+
+    entries = []
+    invalid_batches = []
+    for index, feature in enumerate(features):
+        geom = feature_geometry(feature)
+        if geom is None or geom.is_empty:
+            invalid_batches.append([feature])
+            continue
+        centroid = geom.centroid
+        entries.append(
+            {
+                "index": index,
+                "feature": feature,
+                "bounds": geom.bounds,
+                "centroid": (centroid.x, centroid.y),
+            }
+        )
+
+    remaining = sorted(entries, key=lambda item: (item["centroid"][1], item["centroid"][0], item["index"]))
+    batches = []
+    while remaining:
+        batch = [remaining.pop(0)]
+        batch_bounds = batch[0]["bounds"]
+        centroid_sum_x = batch[0]["centroid"][0]
+        centroid_sum_y = batch[0]["centroid"][1]
+
+        while len(batch) < WATER_BATCH_MAX_FEATURES:
+            batch_centroid_x = centroid_sum_x / len(batch)
+            batch_centroid_y = centroid_sum_y / len(batch)
+            best_index = None
+            best_distance = None
+
+            for candidate_index, candidate in enumerate(remaining):
+                candidate_bounds = combine_raw_bounds(batch_bounds, candidate["bounds"])
+                if not raw_bounds_can_batch(candidate_bounds):
+                    continue
+                dx = candidate["centroid"][0] - batch_centroid_x
+                dy = candidate["centroid"][1] - batch_centroid_y
+                distance = (dx * dx) + (dy * dy)
+                if best_distance is None or distance < best_distance:
+                    best_distance = distance
+                    best_index = candidate_index
+
+            if best_index is None:
+                break
+
+            batch.append(remaining.pop(best_index))
+            batch_bounds = combine_raw_bounds(batch_bounds, batch[-1]["bounds"])
+            centroid_sum_x += batch[-1]["centroid"][0]
+            centroid_sum_y += batch[-1]["centroid"][1]
+
+        batches.append([item["feature"] for item in batch])
+
+    return batches + invalid_batches
 
 
 def validated_lnglat_bounds(bounds) -> tuple[float, float, float, float]:
@@ -577,20 +670,25 @@ def detect_water_polygons_per_feature(features: list[dict], mapbox_token: str, p
     all_polygons = []
     methods = []
     total = len(features)
+    processed = 0
 
     if progress_callback is not None:
         progress_callback(0, total)
 
-    for index, feature in enumerate(features):
+    batches = spatial_feature_batches(features)
+    for batch_index, batch in enumerate(batches):
         try:
-            polygons, method = detect_water_polygons([feature], mapbox_token)
+            polygons, method = detect_water_polygons(batch, mapbox_token)
         except Exception as exc:
-            print(f"Auto water skipped parcel {index + 1}: {exc}")
+            start = processed + 1
+            end = processed + len(batch)
+            print(f"Auto water skipped parcel batch {batch_index + 1} ({start}-{end}): {exc}")
         else:
             methods.append(method)
             all_polygons.extend(polygons)
+        processed += len(batch)
         if progress_callback is not None:
-            progress_callback(index + 1, total)
+            progress_callback(processed, total)
 
     method = methods[0] if methods and all(item == methods[0] for item in methods) else "mixed"
     return all_polygons, method
