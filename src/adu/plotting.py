@@ -164,9 +164,9 @@ def plot_results(
                 draw_polygon(
                     ax,
                     poly,
-                    facecolor="#4f9fd8",
-                    edgecolor="#1b5f8f",
-                    linewidth=1.2,
+                    facecolor="#ffd21f",
+                    edgecolor="#9b6a00",
+                    linewidth=1.1,
                     alpha=0.72,
                     zorder=5,
                 )
@@ -223,7 +223,7 @@ def plot_results(
         [
             ("Parcel", "#222222", 1.0),
             ("Building footprint", "#cfcfcf", 1.0),
-            ("Water / unavailable area", "#4f9fd8", 0.72),
+            ("Water / unavailable area", "#ffd21f", 0.72),
             ("Buildable area after setback", "#5d927e", 0.6),
             (adu_label, adu_facecolor, 0.75),
         ],

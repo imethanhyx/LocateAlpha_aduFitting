@@ -6,6 +6,9 @@ import io
 import json
 import math
 import os
+import shutil
+import subprocess
+import tempfile
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -24,6 +27,21 @@ AUTO_WATER_FILENAME = "auto_water.geojson"
 SATELLITE_IMAGE_SIZE = 384
 SAM_CHECKPOINT = MODEL_DIR / "checkpoints" / "sam2.1_hiera_tiny.pt"
 SAM_CONFIG = "configs/sam2.1/sam2.1_hiera_t.yaml"
+GEOSAM_SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "geosam_detect_water.R"
+GEOSAM_PROMPT = os.environ.get("ADU_GEOSAM_WATER_PROMPT", "swimming pool")
+GEOSAM_ZOOM = int(os.environ.get("ADU_GEOSAM_ZOOM", "18"))
+GEOSAM_THRESHOLD = float(os.environ.get("ADU_GEOSAM_THRESHOLD", "0.35"))
+GEOSAM_MIN_AREA_M2 = float(os.environ.get("ADU_GEOSAM_MIN_AREA_M2", "2"))
+GEOSAM_MAX_VIEW_DEGREES = float(os.environ.get("ADU_GEOSAM_MAX_VIEW_DEGREES", "0.006"))
+WATER_BACKEND = os.environ.get("ADU_WATER_BACKEND", "local").strip().lower()
+WATER_ENDPOINT = os.environ.get("ADU_WATER_ENDPOINT", "").strip()
+WATER_API_KEY = os.environ.get("ADU_WATER_API_KEY", "").strip()
+WATER_CLOUD_SEND_MAPBOX_TOKEN = os.environ.get("ADU_WATER_CLOUD_SEND_MAPBOX_TOKEN", "").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+}
+WATER_CLOUD_TIMEOUT_SECONDS = int(os.environ.get("ADU_WATER_CLOUD_TIMEOUT_SECONDS", "300"))
 
 _SAM_GENERATOR = None
 _SAM_ERROR = None
@@ -80,6 +98,39 @@ def square_bounds(min_lon: float, min_lat: float, max_lon: float, max_lat: float
     half_lat = size / 2
     center_lon = (min_lon + max_lon) / 2
     return center_lon - half_lon, center_lat - half_lat, center_lon + half_lon, center_lat + half_lat
+
+
+def validated_lnglat_bounds(bounds) -> tuple[float, float, float, float]:
+    if not isinstance(bounds, (list, tuple)) or len(bounds) != 4:
+        raise ValueError("Detection bounds must be [west, south, east, north].")
+
+    min_lon, min_lat, max_lon, max_lat = (float(value) for value in bounds)
+    if min_lon >= max_lon or min_lat >= max_lat:
+        raise ValueError("Detection bounds are empty.")
+    if not (-180 <= min_lon <= 180 and -180 <= max_lon <= 180 and -90 <= min_lat <= 90 and -90 <= max_lat <= 90):
+        raise ValueError("Auto water needs longitude/latitude map bounds.")
+
+    return square_bounds(min_lon, min_lat, max_lon, max_lat)
+
+
+def raw_lnglat_bounds(bounds) -> tuple[float, float, float, float]:
+    if not isinstance(bounds, (list, tuple)) or len(bounds) != 4:
+        raise ValueError("Detection bounds must be [west, south, east, north].")
+
+    min_lon, min_lat, max_lon, max_lat = (float(value) for value in bounds)
+    if min_lon >= max_lon or min_lat >= max_lat:
+        raise ValueError("Detection bounds are empty.")
+    if not (-180 <= min_lon <= 180 and -180 <= max_lon <= 180 and -90 <= min_lat <= 90 and -90 <= max_lat <= 90):
+        raise ValueError("Auto water needs longitude/latitude map bounds.")
+
+    return min_lon, min_lat, max_lon, max_lat
+
+
+def require_reasonable_view(bounds: tuple[float, float, float, float]) -> None:
+    width = bounds[2] - bounds[0]
+    height = bounds[3] - bounds[1]
+    if max(width, height) > GEOSAM_MAX_VIEW_DEGREES:
+        raise ValueError("Zoom closer to the parcel area before using Auto Water, or click a parcel first.")
 
 
 def fetch_satellite_image(bounds: tuple[float, float, float, float], mapbox_token: str) -> Image.Image:
@@ -321,6 +372,129 @@ def mask_to_polygons(mask: np.ndarray, bounds: tuple[float, float, float, float]
     return polygons
 
 
+def geojson_polygons(path: Path) -> list[Polygon]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    polygons = []
+    for feature in data.get("features") or []:
+        geometry = feature.get("geometry") if isinstance(feature, dict) else None
+        if not geometry:
+            continue
+        geom = clean_geometry(shape(geometry))
+        if geom is None or geom.is_empty:
+            continue
+        parts = getattr(geom, "geoms", [geom])
+        polygons.extend(part for part in parts if part.geom_type == "Polygon" and part.area > 0)
+    return polygons
+
+
+def geojson_polygons_from_data(data: dict) -> list[Polygon]:
+    polygons = []
+    for feature in data.get("features") or []:
+        geometry = feature.get("geometry") if isinstance(feature, dict) else None
+        if not geometry:
+            continue
+        geom = clean_geometry(shape(geometry))
+        if geom is None or geom.is_empty:
+            continue
+        parts = getattr(geom, "geoms", [geom])
+        polygons.extend(part for part in parts if part.geom_type == "Polygon" and part.area > 0)
+    return polygons
+
+
+def geosam_water_polygons(bounds, mapbox_token: str, square: bool = True) -> tuple[list[Polygon], str]:
+    if not mapbox_token:
+        raise ValueError("Set MAPBOX_ACCESS_TOKEN before using GeoSAM auto water.")
+    if not GEOSAM_SCRIPT.exists():
+        raise RuntimeError(f"GeoSAM detector script is missing: {GEOSAM_SCRIPT}")
+
+    rscript = shutil.which("Rscript")
+    if not rscript:
+        raise RuntimeError("Rscript was not found. Install R and GeoSAM before using GeoSAM auto water.")
+
+    validated_bounds = validated_lnglat_bounds(bounds) if square else raw_lnglat_bounds(bounds)
+    with tempfile.NamedTemporaryFile(suffix=".geojson", delete=False) as temp_file:
+        output_path = Path(temp_file.name)
+
+    env = os.environ.copy()
+    env["MAPBOX_ACCESS_TOKEN"] = mapbox_token
+    env.setdefault("MAPBOX_PUBLIC_TOKEN", mapbox_token)
+
+    command = [
+        rscript,
+        str(GEOSAM_SCRIPT),
+        *(f"{value:.12f}" for value in validated_bounds),
+        GEOSAM_PROMPT,
+        str(output_path),
+        str(GEOSAM_ZOOM),
+        str(GEOSAM_THRESHOLD),
+        str(GEOSAM_MIN_AREA_M2),
+    ]
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=GEOSAM_SCRIPT.parents[1],
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=900,
+            check=False,
+        )
+        if completed.returncode != 0:
+            detail = (completed.stderr or completed.stdout or "").strip()
+            raise RuntimeError(detail or f"GeoSAM exited with status {completed.returncode}.")
+        return geojson_polygons(output_path), f"geosam/sam3 ({GEOSAM_PROMPT})"
+    finally:
+        output_path.unlink(missing_ok=True)
+
+
+def cloud_water_polygons(bounds, mapbox_token: str, square: bool = True) -> tuple[list[Polygon], str]:
+    if not WATER_ENDPOINT:
+        raise ValueError("Set ADU_WATER_ENDPOINT when ADU_WATER_BACKEND=cloud.")
+
+    validated_bounds = validated_lnglat_bounds(bounds) if square else raw_lnglat_bounds(bounds)
+    payload = {
+        "bounds": list(validated_bounds),
+        "prompt": GEOSAM_PROMPT,
+        "zoom": GEOSAM_ZOOM,
+        "threshold": GEOSAM_THRESHOLD,
+        "min_area_m2": GEOSAM_MIN_AREA_M2,
+        "response_format": "geojson",
+    }
+    if WATER_CLOUD_SEND_MAPBOX_TOKEN:
+        payload["mapbox_token"] = mapbox_token
+
+    headers = {"Content-Type": "application/json"}
+    if WATER_API_KEY:
+        headers["Authorization"] = f"Bearer {WATER_API_KEY}"
+
+    request = urllib.request.Request(
+        WATER_ENDPOINT,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=WATER_CLOUD_TIMEOUT_SECONDS) as response:
+        result = json.loads(response.read().decode("utf-8"))
+
+    method = str(result.get("method") or "cloud")
+    if "sam3" not in method.lower():
+        raise RuntimeError(f"Cloud water endpoint did not report a SAM3 method: {method}")
+
+    geojson = result.get("geojson") or result
+    if not isinstance(geojson, dict) or geojson.get("type") != "FeatureCollection":
+        raise RuntimeError("Cloud water endpoint must return a GeoJSON FeatureCollection or a 'geojson' field.")
+
+    return geojson_polygons_from_data(geojson), method
+
+
+def sam3_water_polygons(bounds, mapbox_token: str, square: bool = True) -> tuple[list[Polygon], str]:
+    if WATER_BACKEND == "cloud":
+        return cloud_water_polygons(bounds, mapbox_token, square=square)
+    if WATER_BACKEND not in {"", "local"}:
+        raise ValueError("ADU_WATER_BACKEND must be 'local' or 'cloud'.")
+    return geosam_water_polygons(bounds, mapbox_token, square=square)
+
+
 def clip_polygons_to_features(polygons: list[Polygon], features: list[dict]) -> list[Polygon]:
     parcel_parts = parcel_geometries(features)
     if not parcel_parts:
@@ -342,6 +516,27 @@ def clip_polygons_to_features(polygons: list[Polygon], features: list[dict]) -> 
     return clipped_polygons
 
 
+def features_intersecting_bounds(features: list[dict], bounds: tuple[float, float, float, float]) -> list[dict]:
+    view = Polygon(
+        [
+            (bounds[0], bounds[1]),
+            (bounds[2], bounds[1]),
+            (bounds[2], bounds[3]),
+            (bounds[0], bounds[3]),
+            (bounds[0], bounds[1]),
+        ]
+    )
+    matches = []
+    for feature in features:
+        geometry = feature.get("geometry")
+        if not geometry:
+            continue
+        geom = clean_geometry(shape(geometry))
+        if geom is not None and not geom.is_empty and geom.intersects(view):
+            matches.append(feature)
+    return matches
+
+
 def save_polygons(polygons: list[Polygon], filename: str, method: str) -> str:
     features = []
     for poly in polygons:
@@ -360,6 +555,15 @@ def save_polygons(polygons: list[Polygon], filename: str, method: str) -> str:
 
 def detect_water_polygons(features: list[dict], mapbox_token: str) -> tuple[list[Polygon], str]:
     bounds = lnglat_bounds(features)
+    try:
+        polygons, method = sam3_water_polygons(bounds, mapbox_token)
+        clipped = clip_polygons_to_features(polygons, features)
+        if clipped:
+            return clipped, method
+        print(f"SAM3 auto water found no clipped polygons; falling back to color/SAM2 detection.")
+    except Exception as exc:
+        print(f"SAM3 auto water failed; falling back to color/SAM2 detection: {exc}")
+
     image = fetch_satellite_image(bounds, mapbox_token)
     seed = water_seed_mask(image)
     if not seed.any():
@@ -369,13 +573,69 @@ def detect_water_polygons(features: list[dict], mapbox_token: str) -> tuple[list
     return clip_polygons_to_features(mask_to_polygons(mask, bounds), features), method
 
 
-def auto_generate_water(input_path: Path, mapbox_token: str, feature_index=None) -> AutoWaterResult:
+def detect_water_polygons_per_feature(features: list[dict], mapbox_token: str, progress_callback=None) -> tuple[list[Polygon], str]:
+    all_polygons = []
+    methods = []
+    total = len(features)
+
+    if progress_callback is not None:
+        progress_callback(0, total)
+
+    for index, feature in enumerate(features):
+        try:
+            polygons, method = detect_water_polygons([feature], mapbox_token)
+        except Exception as exc:
+            print(f"Auto water skipped parcel {index + 1}: {exc}")
+        else:
+            methods.append(method)
+            all_polygons.extend(polygons)
+        if progress_callback is not None:
+            progress_callback(index + 1, total)
+
+    method = methods[0] if methods and all(item == methods[0] for item in methods) else "mixed"
+    return all_polygons, method
+
+
+def detect_water_polygons_in_bounds(bounds, mapbox_token: str, clip_features: list[dict] | None = None) -> tuple[list[Polygon], str]:
+    validated_bounds = raw_lnglat_bounds(bounds)
+    require_reasonable_view(validated_bounds)
+    try:
+        polygons, method = sam3_water_polygons(validated_bounds, mapbox_token, square=False)
+        if clip_features is not None:
+            polygons = clip_polygons_to_features(polygons, clip_features)
+        if polygons:
+            return polygons, method
+        print(f"SAM3 auto water found no clipped polygons; falling back to color/SAM2 detection.")
+    except Exception as exc:
+        print(f"SAM3 auto water failed; falling back to color/SAM2 detection: {exc}")
+
+    image = fetch_satellite_image(validated_bounds, mapbox_token)
+    seed = water_seed_mask(image)
+    if not seed.any():
+        return [], "color"
+
+    mask, method = sam_refined_water_mask(image, seed)
+    polygons = mask_to_polygons(mask, validated_bounds)
+    if clip_features is not None:
+        polygons = clip_polygons_to_features(polygons, clip_features)
+    return polygons, method
+
+
+def auto_generate_water(input_path: Path, mapbox_token: str, feature_index=None, progress_callback=None) -> AutoWaterResult:
     selected_features = selected_geojson_features(input_path, feature_index)
     if feature_index in (None, "") and len(selected_features) > 1:
-        selected_features = [selected_features[0]]
-
-    polygons, method = detect_water_polygons(selected_features, mapbox_token)
+        polygons, method = detect_water_polygons_per_feature(
+            selected_features,
+            mapbox_token,
+            progress_callback=progress_callback,
+        )
+    else:
+        if progress_callback is not None:
+            progress_callback(0, len(selected_features))
+        polygons, method = detect_water_polygons(selected_features, mapbox_token)
+        if progress_callback is not None:
+            progress_callback(len(selected_features), len(selected_features))
     save_polygons(polygons, AUTO_WATER_FILENAME, method)
     if polygons:
         return AutoWaterResult(AUTO_WATER_FILENAME, len(polygons), method, f"Generated {len(polygons)} water polygon(s).")
-    return AutoWaterResult(AUTO_WATER_FILENAME, 0, method, "No water-colored pixels were found.")
+    return AutoWaterResult(AUTO_WATER_FILENAME, 0, method, "No water features were found.")

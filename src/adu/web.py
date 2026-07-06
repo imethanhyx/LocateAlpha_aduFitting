@@ -758,6 +758,15 @@ def web_app_html() -> str:
       background: var(--accent-soft);
       color: var(--accent-dark);
     }
+    .map-tools button:disabled {
+      cursor: not-allowed;
+      opacity: 0.55;
+      box-shadow: none;
+    }
+    .map-tools button:disabled:hover {
+      background: rgba(255, 255, 255, 0.94);
+      color: var(--ink);
+    }
     .map-tools button.active {
       background: var(--accent);
       border-color: var(--accent);
@@ -891,7 +900,7 @@ def web_app_html() -> str:
           <legend>Dataset</legend>
           <label class="upload-row">
             Input file
-            <button id="inputFileButton" class="file-picker-button" type="button">adu_sample.txt</button>
+            <button id="inputFileButton" class="file-picker-button" type="button">__DEFAULT_INPUT__</button>
             <input id="uploadInput" type="file" accept=".geojson,.json,.txt" hidden>
             <select id="input" name="input" hidden></select>
           </label>
@@ -910,6 +919,16 @@ def web_app_html() -> str:
             <label>Distance from house<input name="building_clearance" type="number" min="0" step="any" value="1"></label>
           </div>
         </fieldset>
+        <button id="autoWater" type="button">Auto Water</button>
+        <div id="autoProgressWrap" class="progress-wrap" hidden>
+          <div class="progress-top">
+            <span id="autoProgressLabel">Preparing water detection</span>
+            <span id="autoProgressPct">0%</span>
+          </div>
+          <div class="progress-track" aria-hidden="true">
+            <div id="autoProgressFill" class="progress-fill"></div>
+          </div>
+        </div>
         <button id="run" type="submit">Run Analysis</button>
         <div id="progressWrap" class="progress-wrap" hidden>
           <div class="progress-top">
@@ -937,7 +956,7 @@ def web_app_html() -> str:
             <option value="light">Map</option>
             <option value="satellite">Satellite</option>
           </select>
-          <button id="autoWater" type="button">Auto Water</button>
+          <button id="goToParcels" type="button" disabled>Go to Parcels</button>
           <button id="drawWater" type="button">Draw Water</button>
           <button id="saveWater" type="button" disabled>Save Water</button>
           <button id="clearWaterDraw" type="button" class="secondary" disabled>Clear</button>
@@ -967,11 +986,18 @@ def web_app_html() -> str:
     const drawWaterButton = document.querySelector("#drawWater");
     const saveWaterButton = document.querySelector("#saveWater");
     const clearWaterDrawButton = document.querySelector("#clearWaterDraw");
+    const goToParcelsButton = document.querySelector("#goToParcels");
     const mapStyleSelect = document.querySelector("#mapStyle");
     const mapStyles = {
       light: "mapbox://styles/mapbox/light-v11",
       satellite: "mapbox://styles/mapbox/satellite-streets-v12"
     };
+    const waterHighlightFill = "#ffd21f";
+    const waterHighlightLine = "#9b6a00";
+    const autoProgressWrap = document.querySelector("#autoProgressWrap");
+    const autoProgressFill = document.querySelector("#autoProgressFill");
+    const autoProgressPct = document.querySelector("#autoProgressPct");
+    const autoProgressLabel = document.querySelector("#autoProgressLabel");
     const progressWrap = document.querySelector("#progressWrap");
     const progressFill = document.querySelector("#progressFill");
     const progressPct = document.querySelector("#progressPct");
@@ -1015,6 +1041,28 @@ def web_app_html() -> str:
       progressTimer = null;
       setProgress(0, label);
       progressWrap.hidden = true;
+    }
+
+    function setAutoProgress(percent, label) {
+      const value = Math.max(0, Math.min(100, Math.round(percent)));
+      autoProgressFill.style.width = `${value}%`;
+      autoProgressPct.textContent = `${value}% complete`;
+      autoProgressLabel.textContent = label;
+    }
+
+    function startAutoProgress() {
+      autoProgressWrap.hidden = false;
+      setAutoProgress(0, "Preparing water detection");
+    }
+
+    function finishAutoProgress() {
+      autoProgressFill.style.width = "100%";
+      autoProgressPct.textContent = "100% complete";
+    }
+
+    function stopAutoProgress(label) {
+      setAutoProgress(0, label);
+      autoProgressWrap.hidden = true;
     }
 
     function emptyFeatureCollection() {
@@ -1092,6 +1140,20 @@ def web_app_html() -> str:
       };
       const bounds = boundsForGeoJSON(allFeatures);
       if (bounds) map.fitBounds(bounds, { padding: 42, duration: 500, maxZoom: 18 });
+    }
+
+    function updateGoToParcelsButton() {
+      goToParcelsButton.disabled = !mapLoaded || !boundsForGeoJSON(selectedParcelData || emptyFeatureCollection());
+    }
+
+    function goToSelectedParcels() {
+      const bounds = boundsForGeoJSON(selectedParcelData || emptyFeatureCollection());
+      if (!mapLoaded || !bounds) {
+        setMapStatus("Map overlay requires longitude/latitude GeoJSON before it can jump to parcels.");
+        return;
+      }
+      map.fitBounds(bounds, { padding: 52, duration: 650, maxZoom: 18 });
+      setMapStatus(`Centered on ${input.value}.`, false);
     }
 
     function addFeatureIndexes(data) {
@@ -1213,8 +1275,8 @@ def web_app_html() -> str:
         type: "fill",
         source: "water",
         paint: {
-          "fill-color": "#4f9fd8",
-          "fill-opacity": 0.52
+          "fill-color": waterHighlightFill,
+          "fill-opacity": 0.68
         }
       });
       map.addLayer({
@@ -1222,8 +1284,8 @@ def web_app_html() -> str:
         type: "line",
         source: "water",
         paint: {
-          "line-color": "#1b5f8f",
-          "line-width": 2
+          "line-color": waterHighlightLine,
+          "line-width": 1.6
         }
       });
       map.addLayer({
@@ -1336,7 +1398,78 @@ def web_app_html() -> str:
           polygon: true,
           trash: true
         },
-        defaultMode: "simple_select"
+        defaultMode: "simple_select",
+        styles: [
+          {
+            id: "gl-draw-polygon-fill-inactive",
+            type: "fill",
+            filter: ["all", ["==", "active", "false"], ["==", "$type", "Polygon"], ["!=", "mode", "static"]],
+            paint: {
+              "fill-color": waterHighlightFill,
+              "fill-outline-color": waterHighlightLine,
+              "fill-opacity": 0.5
+            }
+          },
+          {
+            id: "gl-draw-polygon-fill-active",
+            type: "fill",
+            filter: ["all", ["==", "active", "true"], ["==", "$type", "Polygon"]],
+            paint: {
+              "fill-color": waterHighlightFill,
+              "fill-outline-color": waterHighlightLine,
+              "fill-opacity": 0.42
+            }
+          },
+          {
+            id: "gl-draw-polygon-stroke-inactive",
+            type: "line",
+            filter: ["all", ["==", "active", "false"], ["==", "$type", "Polygon"], ["!=", "mode", "static"]],
+            layout: {
+              "line-cap": "round",
+              "line-join": "round"
+            },
+            paint: {
+              "line-color": waterHighlightLine,
+              "line-width": 2
+            }
+          },
+          {
+            id: "gl-draw-polygon-stroke-active",
+            type: "line",
+            filter: ["all", ["==", "active", "true"], ["==", "$type", "Polygon"]],
+            layout: {
+              "line-cap": "round",
+              "line-join": "round"
+            },
+            paint: {
+              "line-color": waterHighlightLine,
+              "line-dasharray": [0.2, 2],
+              "line-width": 2
+            }
+          },
+          {
+            id: "gl-draw-polygon-and-line-vertex-active",
+            type: "circle",
+            filter: ["all", ["==", "meta", "vertex"], ["==", "$type", "Point"]],
+            paint: {
+              "circle-radius": 4,
+              "circle-color": "#ffffff",
+              "circle-stroke-color": waterHighlightLine,
+              "circle-stroke-width": 2
+            }
+          },
+          {
+            id: "gl-draw-polygon-midpoint",
+            type: "circle",
+            filter: ["all", ["==", "meta", "midpoint"], ["==", "$type", "Point"]],
+            paint: {
+              "circle-radius": 3,
+              "circle-color": waterHighlightFill,
+              "circle-stroke-color": waterHighlightLine,
+              "circle-stroke-width": 1
+            }
+          }
+        ]
       });
       map.addControl(draw, "top-right");
       map.on("draw.create", () => {
@@ -1350,6 +1483,7 @@ def web_app_html() -> str:
       map.on("style.load", () => {
         mapLoaded = true;
         refreshCustomMapLayers();
+        updateGoToParcelsButton();
         mapStatus.hidden = true;
       });
       map.on("error", () => {
@@ -1372,6 +1506,7 @@ def web_app_html() -> str:
         mapStatus.textContent = "Map overlay requires longitude/latitude GeoJSON. This file uses local drawing coordinates.";
         setSourceData("parcels", emptyFeatureCollection());
       }
+      updateGoToParcelsButton();
       setSourceData("adus", emptyFeatureCollection());
       setAduLayerMode("largest");
       await loadWaterOverlay();
@@ -1399,17 +1534,18 @@ def web_app_html() -> str:
     async function loadDatasets(preferredInput = "") {
       const response = await fetch("/api/datasets");
       const data = await response.json();
-      const currentInput = preferredInput || input.value || "adu_sample.txt";
+      const defaultInput = "__DEFAULT_INPUT__";
+      const currentInput = preferredInput || input.value || defaultInput;
       const currentWater = waterLayer.value || "__none__";
       input.innerHTML = "";
       for (const file of data.files) {
         const option = document.createElement("option");
         option.value = file;
         option.textContent = file;
-        if (file === currentInput || (!currentInput && file === "adu_sample.txt")) option.selected = true;
+        if (file === currentInput || (!currentInput && file === defaultInput)) option.selected = true;
         input.append(option);
       }
-      inputFileButton.textContent = input.value || "adu_sample.txt";
+      inputFileButton.textContent = input.value || defaultInput;
       waterLayer.innerHTML = "";
       const noneOption = document.createElement("option");
       noneOption.value = "__none__";
@@ -1489,24 +1625,23 @@ def web_app_html() -> str:
     async function autoDetectWater() {
       autoWaterButton.disabled = true;
       autoWaterButton.textContent = "Finding...";
-      setMapStatus("Fetching satellite image and running water detection.");
+      startAutoProgress();
+      setMapStatus("Fetching satellite image for the selected parcel area and running water detection.");
       try {
         const payload = { input: input.value };
-        if (Number.isFinite(selectedParcelFeatureIndex)) payload.feature_index = selectedParcelFeatureIndex;
-        const response = await fetch("/api/auto-water-layer", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload)
-        });
-        const result = await response.json();
-        if (!response.ok) throw new Error(result.error || "Auto water detection failed.");
+        if (Number.isFinite(selectedParcelFeatureIndex)) {
+          payload.feature_index = selectedParcelFeatureIndex;
+        }
+        const result = await streamAutoWater(payload);
         await loadDatasets();
         waterLayer.value = result.filename;
         await loadWaterOverlay();
         fitMapToData(selectedParcelData, selectedWaterData);
         setMapStatus(`${result.message} Method: ${result.method}.`);
+        finishAutoProgress();
       } catch (err) {
         setMapStatus(err.message);
+        stopAutoProgress("Water detection stopped");
       } finally {
         autoWaterButton.disabled = false;
         autoWaterButton.textContent = "Auto Water";
@@ -1516,7 +1651,7 @@ def web_app_html() -> str:
     input.addEventListener("change", () => {
       selectedParcelFeatureIndex = null;
       setHoveredParcel(null);
-      inputFileButton.textContent = input.value || "adu_sample.txt";
+      inputFileButton.textContent = input.value || defaultInput;
       loadParcelOverlay().catch(err => {
         mapStatus.hidden = false;
         mapStatus.textContent = err.message;
@@ -1543,6 +1678,10 @@ def web_app_html() -> str:
       changeMapStyle(mapStyleSelect.value);
     });
 
+    goToParcelsButton.addEventListener("click", () => {
+      goToSelectedParcels();
+    });
+
     autoWaterButton.addEventListener("click", () => {
       autoDetectWater();
     });
@@ -1566,6 +1705,48 @@ def web_app_html() -> str:
       updateDrawButtons();
       setMapStatus("Drawn water area cleared.", false);
     });
+
+    async function streamAutoWater(payload) {
+      const response = await fetch("/api/auto-water-stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      if (!response.ok) throw new Error("Auto water detection failed.");
+      if (!response.body) throw new Error("Auto water progress streaming is not available.");
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let data = null;
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\\n");
+        buffer = lines.pop();
+
+        for (const line of lines) {
+          if (!line.trim()) continue;
+          const message = JSON.parse(line);
+          if (message.type === "progress") {
+            setAutoProgress(
+              message.percent,
+              `Parcel ${message.current} of ${message.total}`
+            );
+          } else if (message.type === "result") {
+            data = message.data;
+          } else if (message.type === "error") {
+            const detail = message.detail ? ` (${message.detail})` : "";
+            throw new Error(`${message.error || "Auto water detection failed."}${detail}`);
+          }
+        }
+      }
+
+      if (!data) throw new Error("Auto water detection did not return results.");
+      return data;
+    }
 
     async function streamAnalysis(payload) {
       const response = await fetch("/api/run-stream", {
@@ -1702,7 +1883,7 @@ def web_app_html() -> str:
     });
   </script>
 </body>
-</html>"""
+</html>""".replace("__DEFAULT_INPUT__", DEFAULT_INPUT.name)
 
 
 class AduWebHandler(BaseHTTPRequestHandler):
@@ -1762,6 +1943,9 @@ class AduWebHandler(BaseHTTPRequestHandler):
         if path == "/api/auto-water-layer":
             self.handle_auto_water_layer()
             return
+        if path == "/api/auto-water-stream":
+            self.handle_auto_water_stream()
+            return
         if path == "/api/upload-dataset":
             self.handle_upload_dataset()
             return
@@ -1816,6 +2000,57 @@ class AduWebHandler(BaseHTTPRequestHandler):
                 "message": result.message,
             }
         )
+
+    def handle_auto_water_stream(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length) or b"{}")
+        except Exception as exc:
+            self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            return
+
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+        def progress_callback(completed: int, total: int) -> None:
+            if total <= 0:
+                return
+            current = total if completed >= total else min(max(completed + 1, 1), total)
+            percent = round((completed / total) * 100)
+            self.send_stream_event(
+                {
+                    "type": "progress",
+                    "current": current,
+                    "total": total,
+                    "percent": percent,
+                }
+            )
+
+        try:
+            input_path = safe_input_path(str(payload.get("input") or DEFAULT_INPUT))
+            result = auto_generate_water(
+                input_path=input_path,
+                mapbox_token=mapbox_access_token(),
+                feature_index=payload.get("feature_index"),
+                progress_callback=progress_callback,
+            )
+            self.send_stream_event(
+                {
+                    "type": "result",
+                    "data": {
+                        "filename": result.filename,
+                        "feature_count": result.feature_count,
+                        "method": result.method,
+                        "message": result.message,
+                    },
+                }
+            )
+        except Exception as exc:
+            traceback.print_exc()
+            self.send_stream_event({"type": "error", **error_payload(exc)})
 
     def handle_upload_dataset(self) -> None:
         try:

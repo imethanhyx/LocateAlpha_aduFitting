@@ -30,3 +30,96 @@ http://127.0.0.1:8765/
 ## Notes
 
 SAM 2 and PyTorch are large dependencies. The app may need a paid Render instance rather than the free tier, especially when using Auto Water.
+
+For public deployments, prefer cloud Auto Water inference so user devices and the web server do not need to load SAM3 locally:
+
+```bash
+ADU_WATER_BACKEND=cloud
+ADU_WATER_ENDPOINT="https://your-sam3-endpoint.example.com/detect"
+ADU_WATER_API_KEY="your-endpoint-key"
+```
+
+The endpoint must run SAM3 and return GeoJSON polygons in longitude/latitude coordinates. The app sends:
+
+```json
+{
+  "bounds": [-122.0, 37.0, -121.9, 37.1],
+  "prompt": "water",
+  "zoom": 18,
+  "threshold": 0.35,
+  "min_area_m2": 2,
+  "response_format": "geojson"
+}
+```
+
+It should respond with either a GeoJSON `FeatureCollection` plus a `method` containing `sam3`, or:
+
+```json
+{
+  "method": "geosam/sam3 (water)",
+  "geojson": {
+    "type": "FeatureCollection",
+    "features": []
+  }
+}
+```
+
+The app intentionally rejects cloud responses whose `method` does not include `sam3`.
+
+## Deploying the Modal SAM3 Endpoint
+
+This repo includes:
+
+```text
+modal_sam3_endpoint.py
+```
+
+That file defines a Modal web endpoint for SAM3 water detection. It receives parcel bounds from the ADU app, fetches a Mapbox satellite image, runs SAM3 on a Modal GPU, and returns GeoJSON polygons.
+
+Install and log in to Modal:
+
+```bash
+pip install modal
+modal setup
+```
+
+Create required secrets:
+
+```bash
+modal secret create mapbox-token MAPBOX_ACCESS_TOKEN="your-mapbox-token"
+modal secret create hf-token HF_TOKEN="your-huggingface-token"
+modal secret create adu-water-api-key ADU_WATER_API_KEY="choose-a-long-random-string"
+```
+
+Test with a temporary Modal URL:
+
+```bash
+modal serve modal_sam3_endpoint.py
+```
+
+Deploy with a persistent URL:
+
+```bash
+modal deploy modal_sam3_endpoint.py
+```
+
+Modal prints the endpoint URL after deployment. Put that URL into the ADU app environment:
+
+```bash
+ADU_WATER_BACKEND=cloud
+ADU_WATER_ENDPOINT="https://your-modal-url.modal.run"
+ADU_WATER_API_KEY="the-same-long-random-string"
+ADU_WATER_CLOUD_SEND_MAPBOX_TOKEN=false
+```
+
+Then restart the ADU app. Auto Water will call Modal instead of running SAM3 locally.
+
+Optional endpoint tuning:
+
+```bash
+MODAL_GPU=A10G
+SAM3_MODEL_ID=facebook/sam3
+ADU_WATER_IMAGE_SIZE=768
+```
+
+Use `A10G` first. If inference is too slow, try a larger GPU after confirming costs.
