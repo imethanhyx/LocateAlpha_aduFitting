@@ -66,6 +66,24 @@ It should respond with either a GeoJSON `FeatureCollection` plus a `method` cont
 
 The app intentionally rejects cloud responses whose `method` does not include `sam3`.
 
+If SAM3 is exposed through a Gradio app instead of the GeoJSON cloud contract, use the Gradio backend:
+
+```bash
+ADU_WATER_BACKEND=gradio
+ADU_WATER_ENDPOINT="https://your-gradio-app.gradio.live"
+```
+
+The Gradio backend calls `/gradio_api/call/run_image_segmentation`, converts returned annotation masks into map polygons, and keeps SAM3 out of the Render web process.
+
+If SAM3 is exposed through the direct multipart `/segment` API, use:
+
+```bash
+ADU_WATER_BACKEND=segment
+ADU_WATER_ENDPOINT="https://sam3api.locatealpha.com/segment"
+```
+
+The segment backend fetches the satellite image in the ADU app, posts it as `files=@satellite.png` with `text_query` and `conf_thresh`, then converts returned masks into map polygons.
+
 ## Deploying the Modal SAM3 Endpoint
 
 This repo includes:

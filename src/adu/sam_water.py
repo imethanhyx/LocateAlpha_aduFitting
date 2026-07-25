@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import math
@@ -11,6 +12,7 @@ import subprocess
 import tempfile
 import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,10 +36,11 @@ GEOSAM_THRESHOLD = float(os.environ.get("ADU_GEOSAM_THRESHOLD", "0.35"))
 GEOSAM_MIN_AREA_M2 = float(os.environ.get("ADU_GEOSAM_MIN_AREA_M2", "2"))
 GEOSAM_MAX_VIEW_DEGREES = float(os.environ.get("ADU_GEOSAM_MAX_VIEW_DEGREES", "0.006"))
 WATER_BATCH_MAX_VIEW_DEGREES = float(os.environ.get("ADU_WATER_BATCH_MAX_VIEW_DEGREES", str(GEOSAM_MAX_VIEW_DEGREES)))
-WATER_BATCH_MAX_FEATURES = int(os.environ.get("ADU_WATER_BATCH_MAX_FEATURES", "12"))
+WATER_BATCH_MAX_FEATURES = int(os.environ.get("ADU_WATER_BATCH_MAX_FEATURES", "1"))
 WATER_BACKEND = os.environ.get("ADU_WATER_BACKEND", "local").strip().lower()
 WATER_ENDPOINT = os.environ.get("ADU_WATER_ENDPOINT", "").strip()
 WATER_API_KEY = os.environ.get("ADU_WATER_API_KEY", "").strip()
+WATER_ENABLE_COLOR_FALLBACK = os.environ.get("ADU_WATER_ENABLE_COLOR_FALLBACK", "").strip().lower()
 WATER_CLOUD_SEND_MAPBOX_TOKEN = os.environ.get("ADU_WATER_CLOUD_SEND_MAPBOX_TOKEN", "").strip().lower() in {
     "1",
     "true",
@@ -47,6 +50,22 @@ WATER_CLOUD_TIMEOUT_SECONDS = int(os.environ.get("ADU_WATER_CLOUD_TIMEOUT_SECOND
 
 _SAM_GENERATOR = None
 _SAM_ERROR = None
+
+
+def color_fallback_enabled() -> bool:
+    if WATER_ENABLE_COLOR_FALLBACK:
+        return WATER_ENABLE_COLOR_FALLBACK in {"1", "true", "yes"}
+    return WATER_BACKEND in {"", "local"}
+
+
+def sam3_backend_method_name() -> str:
+    if WATER_BACKEND == "gradio":
+        return f"sam3/gradio ({GEOSAM_PROMPT})"
+    if WATER_BACKEND == "cloud":
+        return "sam3/cloud"
+    if WATER_BACKEND in {"segment", "api"}:
+        return f"sam3/segment ({GEOSAM_PROMPT})"
+    return f"geosam/sam3 ({GEOSAM_PROMPT})"
 
 
 @dataclass(frozen=True)
@@ -580,11 +599,223 @@ def cloud_water_polygons(bounds, mapbox_token: str, square: bool = True) -> tupl
     return geojson_polygons_from_data(geojson), method
 
 
+def _read_gradio_event_data(body: str):
+    for line in body.splitlines():
+        line = line.strip()
+        if line.startswith("data:"):
+            return json.loads(line.removeprefix("data:").strip())
+    raise RuntimeError("Gradio endpoint did not return event data.")
+
+
+def _image_data_url(image: Image.Image) -> str:
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
+    return f"data:image/png;base64,{encoded}"
+
+
+def _gradio_request_json(url: str, payload: dict, timeout: int) -> dict:
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def _multipart_form_data(fields: dict[str, str], files: list[tuple[str, str, bytes, str]]) -> tuple[bytes, str]:
+    boundary = f"----LocateAlphaFormBoundary{uuid.uuid4().hex}"
+    body = bytearray()
+    for name, value in fields.items():
+        body.extend(f"--{boundary}\r\n".encode("ascii"))
+        body.extend(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode("ascii"))
+        body.extend(str(value).encode("utf-8"))
+        body.extend(b"\r\n")
+    for field_name, filename, content, content_type in files:
+        body.extend(f"--{boundary}\r\n".encode("ascii"))
+        disposition = f'Content-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\n'
+        body.extend(disposition.encode("utf-8"))
+        body.extend(f"Content-Type: {content_type}\r\n\r\n".encode("ascii"))
+        body.extend(content)
+        body.extend(b"\r\n")
+    body.extend(f"--{boundary}--\r\n".encode("ascii"))
+    return bytes(body), f"multipart/form-data; boundary={boundary}"
+
+
+def _segment_api_request(url: str, image: Image.Image, prompt: str, threshold: float, timeout: int):
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    body, content_type = _multipart_form_data(
+        {"text_query": prompt, "conf_thresh": str(threshold)},
+        [("files", "satellite.png", buffer.getvalue(), "image/png")],
+    )
+    headers = {"Content-Type": content_type}
+    if WATER_API_KEY:
+        headers["Authorization"] = f"Bearer {WATER_API_KEY}"
+    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def _decode_base64_image_mask(value: str, size: tuple[int, int]) -> np.ndarray | None:
+    if "," in value and value.strip().lower().startswith("data:"):
+        value = value.split(",", 1)[1]
+    try:
+        raw = base64.b64decode(value, validate=False)
+        mask_image = Image.open(io.BytesIO(raw))
+    except Exception:
+        return None
+    if mask_image.size != size:
+        mask_image = mask_image.resize(size, Image.Resampling.NEAREST)
+    if "A" in mask_image.getbands():
+        return np.asarray(mask_image.convert("RGBA"))[:, :, 3] > 0
+    return np.asarray(mask_image.convert("L")) > 0
+
+
+def _decode_rle_mask(item: dict, size: tuple[int, int]) -> np.ndarray | None:
+    rle = item.get("rle") or item
+    counts = rle.get("counts") if isinstance(rle, dict) else None
+    rle_size = rle.get("size") if isinstance(rle, dict) else None
+    if not isinstance(counts, list) or not isinstance(rle_size, (list, tuple)) or len(rle_size) != 2:
+        return None
+
+    height, width = int(rle_size[0]), int(rle_size[1])
+    values = np.zeros(height * width, dtype=bool)
+    index = 0
+    fill = False
+    for count in counts:
+        next_index = min(index + int(count), values.size)
+        if fill:
+            values[index:next_index] = True
+        index = next_index
+        fill = not fill
+        if index >= values.size:
+            break
+
+    mask = values.reshape((width, height)).T
+    if mask.shape != (size[1], size[0]):
+        mask_image = Image.fromarray(mask.astype("uint8") * 255, mode="L").resize(size, Image.Resampling.NEAREST)
+        return np.asarray(mask_image) > 0
+    return mask
+
+
+def _mask_array_from_segment_payload(item, size: tuple[int, int]) -> np.ndarray | None:
+    if isinstance(item, list):
+        mask = np.asarray(item)
+        if mask.ndim == 2:
+            return mask.astype(bool)
+
+    if not isinstance(item, dict):
+        return None
+
+    for key in ("mask", "segmentation", "data", "image", "png", "base64", "mask_png_b64"):
+        value = item.get(key)
+        if isinstance(value, list):
+            mask = np.asarray(value)
+            if mask.ndim == 2:
+                return mask.astype(bool)
+        if isinstance(value, str):
+            decoded = _decode_base64_image_mask(value, size)
+            if decoded is not None:
+                return decoded
+        if isinstance(value, dict):
+            decoded = _mask_array_from_segment_payload(value, size)
+            if decoded is not None:
+                return decoded
+
+    return _decode_rle_mask(item, size)
+
+
+def segment_api_water_polygons(bounds, mapbox_token: str, square: bool = True) -> tuple[list[Polygon], str]:
+    if not WATER_ENDPOINT:
+        raise ValueError("Set ADU_WATER_ENDPOINT to the /segment API URL when ADU_WATER_BACKEND=segment.")
+
+    validated_bounds = validated_lnglat_bounds(bounds) if square else raw_lnglat_bounds(bounds)
+    image = fetch_satellite_image(validated_bounds, mapbox_token)
+    result = _segment_api_request(WATER_ENDPOINT, image, GEOSAM_PROMPT, GEOSAM_THRESHOLD, WATER_CLOUD_TIMEOUT_SECONDS)
+
+    first = result[0] if isinstance(result, list) and result else result
+    masks = first.get("masks") if isinstance(first, dict) else None
+    if not masks:
+        return [], f"sam3/segment ({GEOSAM_PROMPT})"
+
+    merged = np.zeros((image.height, image.width), dtype=bool)
+    for item in masks:
+        mask = _mask_array_from_segment_payload(item, image.size)
+        if mask is None:
+            continue
+        if mask.shape != merged.shape:
+            mask_image = Image.fromarray(mask.astype("uint8") * 255, mode="L").resize(image.size, Image.Resampling.NEAREST)
+            mask = np.asarray(mask_image) > 0
+        merged |= mask
+
+    if not merged.any():
+        return [], f"sam3/segment ({GEOSAM_PROMPT})"
+    return mask_to_polygons(clean_binary_mask(merged), validated_bounds), f"sam3/segment ({GEOSAM_PROMPT})"
+
+
+def gradio_water_polygons(bounds, mapbox_token: str, square: bool = True) -> tuple[list[Polygon], str]:
+    if not WATER_ENDPOINT:
+        raise ValueError("Set ADU_WATER_ENDPOINT to the Gradio app URL when ADU_WATER_BACKEND=gradio.")
+
+    validated_bounds = validated_lnglat_bounds(bounds) if square else raw_lnglat_bounds(bounds)
+    image = fetch_satellite_image(validated_bounds, mapbox_token)
+    gradio_base = WATER_ENDPOINT.rstrip("/")
+    api_name = os.environ.get("ADU_WATER_GRADIO_API_NAME", "run_image_segmentation").strip().lstrip("/")
+    call_url = f"{gradio_base}/gradio_api/call/{api_name}"
+
+    payload = {
+        "data": [
+            {
+                "url": _image_data_url(image),
+                "orig_name": "satellite.png",
+                "mime_type": "image/png",
+                "meta": {"_type": "gradio.FileData"},
+            },
+            GEOSAM_PROMPT,
+            GEOSAM_THRESHOLD,
+        ]
+    }
+    start = _gradio_request_json(call_url, payload, WATER_CLOUD_TIMEOUT_SECONDS)
+    event_id = start.get("event_id")
+    if not event_id:
+        raise RuntimeError("Gradio endpoint did not return an event id.")
+
+    with urllib.request.urlopen(f"{call_url}/{event_id}", timeout=WATER_CLOUD_TIMEOUT_SECONDS) as response:
+        event_data = _read_gradio_event_data(response.read().decode("utf-8"))
+
+    result = event_data[0] if isinstance(event_data, list) and event_data else event_data
+    annotations = result.get("annotations") if isinstance(result, dict) else None
+    if not annotations:
+        return [], f"sam3/gradio ({GEOSAM_PROMPT})"
+
+    mask = np.zeros((image.height, image.width), dtype=bool)
+    for annotation in annotations:
+        mask_url = ((annotation or {}).get("image") or {}).get("url")
+        if not mask_url:
+            continue
+        with urllib.request.urlopen(mask_url, timeout=60) as response:
+            mask_image = Image.open(io.BytesIO(response.read())).convert("RGBA")
+        if mask_image.size != image.size:
+            mask_image = mask_image.resize(image.size, Image.Resampling.NEAREST)
+        mask |= np.asarray(mask_image)[:, :, 3] > 0
+
+    if not mask.any():
+        return [], f"sam3/gradio ({GEOSAM_PROMPT})"
+    return mask_to_polygons(clean_binary_mask(mask), validated_bounds), f"sam3/gradio ({GEOSAM_PROMPT})"
+
+
 def sam3_water_polygons(bounds, mapbox_token: str, square: bool = True) -> tuple[list[Polygon], str]:
+    if WATER_BACKEND == "gradio":
+        return gradio_water_polygons(bounds, mapbox_token, square=square)
     if WATER_BACKEND == "cloud":
         return cloud_water_polygons(bounds, mapbox_token, square=square)
+    if WATER_BACKEND in {"segment", "api"}:
+        return segment_api_water_polygons(bounds, mapbox_token, square=square)
     if WATER_BACKEND not in {"", "local"}:
-        raise ValueError("ADU_WATER_BACKEND must be 'local' or 'cloud'.")
+        raise ValueError("ADU_WATER_BACKEND must be 'local', 'cloud', 'gradio', or 'segment'.")
     return geosam_water_polygons(bounds, mapbox_token, square=square)
 
 
@@ -653,8 +884,14 @@ def detect_water_polygons(features: list[dict], mapbox_token: str) -> tuple[list
         clipped = clip_polygons_to_features(polygons, features)
         if clipped:
             return clipped, method
+        if not color_fallback_enabled():
+            print("SAM3 auto water found no clipped polygons; skipping color/SAM2 fallback.")
+            return [], method
         print(f"SAM3 auto water found no clipped polygons; falling back to color/SAM2 detection.")
     except Exception as exc:
+        if not color_fallback_enabled():
+            print(f"SAM3 auto water failed; skipping color/SAM2 fallback: {exc}")
+            return [], sam3_backend_method_name()
         print(f"SAM3 auto water failed; falling back to color/SAM2 detection: {exc}")
 
     image = fetch_satellite_image(bounds, mapbox_token)
@@ -703,8 +940,14 @@ def detect_water_polygons_in_bounds(bounds, mapbox_token: str, clip_features: li
             polygons = clip_polygons_to_features(polygons, clip_features)
         if polygons:
             return polygons, method
+        if not color_fallback_enabled():
+            print("SAM3 auto water found no clipped polygons; skipping color/SAM2 fallback.")
+            return [], method
         print(f"SAM3 auto water found no clipped polygons; falling back to color/SAM2 detection.")
     except Exception as exc:
+        if not color_fallback_enabled():
+            print(f"SAM3 auto water failed; skipping color/SAM2 fallback: {exc}")
+            return [], sam3_backend_method_name()
         print(f"SAM3 auto water failed; falling back to color/SAM2 detection: {exc}")
 
     image = fetch_satellite_image(validated_bounds, mapbox_token)

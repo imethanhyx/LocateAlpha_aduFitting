@@ -12,7 +12,9 @@ import mimetypes
 import os
 import sys
 import tempfile
+import time
 import traceback
+import re
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -171,6 +173,69 @@ def save_custom_water_layer(data: dict) -> str:
     path = DATA_DIR / CUSTOM_WATER_FILENAME
     path.write_text(json.dumps(output, indent=2), encoding="utf-8")
     return CUSTOM_WATER_FILENAME
+
+
+def slugify_filename(value: str, fallback: str = "saved_water") -> str:
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", value.strip()).strip("_").lower()
+    return slug or fallback
+
+
+def unique_data_filename(stem: str, suffix: str = ".geojson") -> str:
+    candidate = f"{stem}{suffix}"
+    counter = 2
+    while (DATA_DIR / candidate).exists():
+        candidate = f"{stem}_{counter}{suffix}"
+        counter += 1
+    return candidate
+
+
+def normalized_water_feature_collection(data: dict, name: str, source: str) -> dict:
+    features = data.get("features") or []
+    water_features = []
+
+    for index, feature in enumerate(features):
+        geometry = feature.get("geometry") if isinstance(feature, dict) else None
+        if not geometry or geometry.get("type") not in {"Polygon", "MultiPolygon"}:
+            continue
+        geom = shape(geometry)
+        if geom.is_empty or not geom.is_valid:
+            raise ValueError(f"Water polygon {index + 1} is not valid.")
+        water_features.append(
+            {
+                "type": "Feature",
+                "properties": {
+                    **(feature.get("properties") or {}),
+                    "class": "water",
+                    "source": source,
+                },
+                "geometry": geometry,
+            }
+        )
+
+    if not water_features:
+        raise ValueError("Choose or generate a water layer before saving.")
+
+    return {
+        "type": "FeatureCollection",
+        "name": name,
+        "features": water_features,
+    }
+
+
+def save_water_layer_copy(payload: dict) -> str:
+    requested_name = str(payload.get("name") or "saved_water")
+    source_name = str(payload.get("source_filename") or "water_layer")
+    stem = slugify_filename(requested_name)
+    if "water" not in stem:
+        stem = f"{stem}_water"
+    filename = unique_data_filename(stem)
+    output = normalized_water_feature_collection(
+        payload,
+        name=Path(filename).stem,
+        source=f"saved_copy:{source_name}",
+    )
+    (DATA_DIR / filename).write_text(json.dumps(output, indent=2), encoding="utf-8")
+    return filename
 
 
 def coerce_float(payload: dict, key: str, default: float, minimum: float | None = None) -> float:
@@ -791,6 +856,16 @@ def web_app_html() -> str:
       min-height: 20px;
       margin-top: -4px;
     }
+    .inline-actions {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .inline-actions button {
+      min-height: 38px;
+      padding: 9px 10px;
+      font-size: 13px;
+    }
     .progress-wrap {
       display: grid;
       gap: 8px;
@@ -906,6 +981,10 @@ def web_app_html() -> str:
           </label>
           <div id="uploadStatus" class="upload-status" role="status"></div>
           <label>Water layer<select id="waterLayer" name="water_layer"></select></label>
+          <div class="inline-actions">
+            <button id="saveWaterCopy" type="button" class="secondary" disabled>Save Copy</button>
+            <button id="exportWater" type="button" class="secondary" disabled>Export GeoJSON</button>
+          </div>
         </fieldset>
         <fieldset>
           <legend>Search</legend>
@@ -919,7 +998,7 @@ def web_app_html() -> str:
             <label>Distance from house<input name="building_clearance" type="number" min="0" step="any" value="1"></label>
           </div>
         </fieldset>
-        <button id="autoWater" type="button">Auto Water</button>
+        <button id="autoWater" type="button">Auto Water Dataset</button>
         <div id="autoProgressWrap" class="progress-wrap" hidden>
           <div class="progress-top">
             <span id="autoProgressLabel">Preparing water detection</span>
@@ -975,6 +1054,8 @@ def web_app_html() -> str:
     const uploadInput = document.querySelector("#uploadInput");
     const uploadStatus = document.querySelector("#uploadStatus");
     const waterLayer = document.querySelector("#waterLayer");
+    const saveWaterCopyButton = document.querySelector("#saveWaterCopy");
+    const exportWaterButton = document.querySelector("#exportWater");
     const form = document.querySelector("#controls");
     const runButton = document.querySelector("#run");
     const error = document.querySelector("#error");
@@ -1017,6 +1098,16 @@ def web_app_html() -> str:
     let isDrawingWater = false;
     let mapParcelInteractionsBound = false;
 
+    function hasWaterFeatures(data) {
+      return Boolean(data && Array.isArray(data.features) && data.features.length);
+    }
+
+    function updateWaterLayerActions() {
+      const canUseWater = waterLayer.value && waterLayer.value !== "__none__" && hasWaterFeatures(selectedWaterData);
+      saveWaterCopyButton.disabled = !canUseWater;
+      exportWaterButton.disabled = !canUseWater;
+    }
+
     function setProgress(percent, label) {
       const value = Math.max(0, Math.min(100, Math.round(percent)));
       progressFill.style.width = `${value}%`;
@@ -1048,6 +1139,14 @@ def web_app_html() -> str:
       autoProgressFill.style.width = `${value}%`;
       autoProgressPct.textContent = `${value}% complete`;
       autoProgressLabel.textContent = label;
+    }
+
+    function formatDuration(seconds) {
+      const value = Math.max(0, Math.round(Number(seconds || 0)));
+      const minutes = Math.floor(value / 60);
+      const remainingSeconds = value % 60;
+      if (minutes <= 0) return `${remainingSeconds}s`;
+      return `${minutes}m ${remainingSeconds}s`;
     }
 
     function startAutoProgress() {
@@ -1223,6 +1322,7 @@ def web_app_html() -> str:
             </div>
             <div class="parcel-popup-actions">
               <button class="secondary" type="button" data-action="cancel">Cancel</button>
+              <button class="secondary" type="button" data-action="auto-water">Auto Water</button>
               <button type="submit">Test Fit</button>
             </div>
           </form>
@@ -1231,6 +1331,18 @@ def web_app_html() -> str:
 
       const popupElement = parcelPopup.getElement();
       popupElement.querySelector('[data-action="cancel"]').addEventListener("click", () => parcelPopup.remove());
+      popupElement.querySelector('[data-action="auto-water"]').addEventListener("click", async event => {
+        if (!Number.isFinite(selectedParcelFeatureIndex)) return;
+        const button = event.currentTarget;
+        button.disabled = true;
+        button.textContent = "Finding...";
+        try {
+          await autoDetectWater(selectedParcelFeatureIndex);
+        } finally {
+          button.disabled = false;
+          button.textContent = "Auto Water";
+        }
+      });
       popupElement.querySelector("form").addEventListener("submit", async event => {
         event.preventDefault();
         if (!Number.isFinite(selectedParcelFeatureIndex)) return;
@@ -1517,6 +1629,7 @@ def web_app_html() -> str:
       if (!waterLayer.value || waterLayer.value === "__none__") {
         selectedWaterData = null;
         setSourceData("water", emptyFeatureCollection());
+        updateWaterLayerActions();
         return;
       }
 
@@ -1529,6 +1642,7 @@ def web_app_html() -> str:
         mapStatus.textContent = "Water overlay requires longitude/latitude GeoJSON. This file uses local drawing coordinates.";
         setSourceData("water", emptyFeatureCollection());
       }
+      updateWaterLayerActions();
     }
 
     async function loadDatasets(preferredInput = "") {
@@ -1622,15 +1736,79 @@ def web_app_html() -> str:
       }
     }
 
-    async function autoDetectWater() {
+    async function saveSelectedWaterCopy() {
+      if (!hasWaterFeatures(selectedWaterData)) {
+        setMapStatus("Choose or generate a water layer before saving a copy.");
+        return;
+      }
+
+      const defaultName = waterLayer.value && waterLayer.value !== "__none__"
+        ? waterLayer.value.replace(/\\.geojson$/i, "")
+        : "saved_water";
+      const requestedName = window.prompt("Save water layer as", defaultName);
+      if (requestedName === null) return;
+
+      saveWaterCopyButton.disabled = true;
+      saveWaterCopyButton.textContent = "Saving...";
+      try {
+        const response = await fetch("/api/save-water-copy", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ...selectedWaterData,
+            name: requestedName,
+            source_filename: waterLayer.value || "water_layer"
+          })
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error || "Water copy was not saved.");
+        await loadDatasets();
+        waterLayer.value = result.filename;
+        await loadWaterOverlay();
+        setMapStatus(`${result.filename} saved for later use.`);
+      } catch (err) {
+        setMapStatus(err.message);
+      } finally {
+        saveWaterCopyButton.textContent = "Save Copy";
+        updateWaterLayerActions();
+      }
+    }
+
+    function exportSelectedWaterGeojson() {
+      if (!hasWaterFeatures(selectedWaterData)) {
+        setMapStatus("Choose or generate a water layer before exporting.");
+        return;
+      }
+
+      const filename = waterLayer.value && waterLayer.value !== "__none__"
+        ? waterLayer.value
+        : "water_layer.geojson";
+      const blob = new Blob([JSON.stringify(selectedWaterData, null, 2)], { type: "application/geo+json" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = filename.endsWith(".geojson") ? filename : `${filename}.geojson`;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      setMapStatus(`${link.download} exported.`);
+    }
+
+    async function autoDetectWater(featureIndex = null) {
       autoWaterButton.disabled = true;
       autoWaterButton.textContent = "Finding...";
       startAutoProgress();
-      setMapStatus("Fetching satellite image for the selected parcel area and running water detection.");
+      const useSelectedParcel = Number.isFinite(featureIndex);
+      setMapStatus(
+        useSelectedParcel
+          ? "Fetching satellite image for the selected parcel area and running water detection."
+          : "Running water detection for all parcels in the dataset."
+      );
       try {
         const payload = { input: input.value };
-        if (Number.isFinite(selectedParcelFeatureIndex)) {
-          payload.feature_index = selectedParcelFeatureIndex;
+        if (useSelectedParcel) {
+          payload.feature_index = featureIndex;
         }
         const result = await streamAutoWater(payload);
         await loadDatasets();
@@ -1644,7 +1822,7 @@ def web_app_html() -> str:
         stopAutoProgress("Water detection stopped");
       } finally {
         autoWaterButton.disabled = false;
-        autoWaterButton.textContent = "Auto Water";
+        autoWaterButton.textContent = "Auto Water Dataset";
       }
     }
 
@@ -1698,6 +1876,14 @@ def web_app_html() -> str:
       saveDrawnWater();
     });
 
+    saveWaterCopyButton.addEventListener("click", () => {
+      saveSelectedWaterCopy();
+    });
+
+    exportWaterButton.addEventListener("click", () => {
+      exportSelectedWaterGeojson();
+    });
+
     clearWaterDrawButton.addEventListener("click", () => {
       if (!draw) return;
       draw.deleteAll();
@@ -1731,9 +1917,12 @@ def web_app_html() -> str:
           if (!line.trim()) continue;
           const message = JSON.parse(line);
           if (message.type === "progress") {
+            const timing = message.estimated_remaining_seconds != null
+              ? ` · ETA ${formatDuration(message.estimated_remaining_seconds)} · total ${formatDuration(message.estimated_total_seconds)}`
+              : "";
             setAutoProgress(
               message.percent,
-              `Parcel ${message.current} of ${message.total}`
+              `Parcel ${message.current} of ${message.total}${timing}`
             );
           } else if (message.type === "result") {
             data = message.data;
@@ -1909,8 +2098,11 @@ class AduWebHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def send_stream_event(self, payload: dict) -> None:
-        self.wfile.write(json.dumps(payload).encode("utf-8") + b"\n")
-        self.wfile.flush()
+        try:
+            self.wfile.write(json.dumps(payload).encode("utf-8") + b"\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError) as exc:
+            raise ConnectionAbortedError("Client closed the progress stream.") from exc
 
     def do_GET(self) -> None:
         path = unquote(urlparse(self.path).path)
@@ -1939,6 +2131,9 @@ class AduWebHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/save-water-layer":
             self.handle_save_water_layer()
+            return
+        if path == "/api/save-water-copy":
+            self.handle_save_water_copy()
             return
         if path == "/api/auto-water-layer":
             self.handle_auto_water_layer()
@@ -1970,6 +2165,18 @@ class AduWebHandler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
             payload = json.loads(self.rfile.read(length) or b"{}")
             filename = save_custom_water_layer(payload)
+        except Exception as exc:
+            traceback.print_exc()
+            self.send_json(error_payload(exc), HTTPStatus.BAD_REQUEST)
+            return
+
+        self.send_json({"filename": filename})
+
+    def handle_save_water_copy(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length) or b"{}")
+            filename = save_water_layer_copy(payload)
         except Exception as exc:
             traceback.print_exc()
             self.send_json(error_payload(exc), HTTPStatus.BAD_REQUEST)
@@ -2015,17 +2222,32 @@ class AduWebHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
 
+        started_at = time.monotonic()
+
         def progress_callback(completed: int, total: int) -> None:
             if total <= 0:
                 return
             current = total if completed >= total else min(max(completed + 1, 1), total)
             percent = round((completed / total) * 100)
+            elapsed_seconds = time.monotonic() - started_at
+            estimated_total_seconds = None
+            estimated_remaining_seconds = None
+            if completed > 0:
+                estimated_total_seconds = elapsed_seconds * (total / completed)
+                estimated_remaining_seconds = max(estimated_total_seconds - elapsed_seconds, 0)
             self.send_stream_event(
                 {
                     "type": "progress",
                     "current": current,
                     "total": total,
                     "percent": percent,
+                    "elapsed_seconds": round(elapsed_seconds, 1),
+                    "estimated_total_seconds": round(estimated_total_seconds, 1)
+                    if estimated_total_seconds is not None
+                    else None,
+                    "estimated_remaining_seconds": round(estimated_remaining_seconds, 1)
+                    if estimated_remaining_seconds is not None
+                    else None,
                 }
             )
 
@@ -2048,9 +2270,14 @@ class AduWebHandler(BaseHTTPRequestHandler):
                     },
                 }
             )
+        except ConnectionAbortedError:
+            return
         except Exception as exc:
             traceback.print_exc()
-            self.send_stream_event({"type": "error", **error_payload(exc)})
+            try:
+                self.send_stream_event({"type": "error", **error_payload(exc)})
+            except ConnectionAbortedError:
+                return
 
     def handle_upload_dataset(self) -> None:
         try:
