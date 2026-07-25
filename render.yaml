@@ -10,3 +10,13 @@ services:
         value: 3.11.9
       - key: MAPBOX_ACCESS_TOKEN
         sync: false
+      - key: ADU_WATER_BACKEND
+        value: segment
+      - key: ADU_WATER_ENDPOINT
+        value: https://sam3api.locatealpha.com/segment
+      - key: ADU_GEOSAM_WATER_PROMPT
+        value: swimming pool
+      - key: ADU_GEOSAM_THRESHOLD
+        value: "0.35"
+      - key: ADU_WATER_BATCH_MAX_FEATURES
+        value: "1"

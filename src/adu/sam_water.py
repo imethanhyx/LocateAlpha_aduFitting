@@ -76,16 +76,19 @@ class AutoWaterResult:
     message: str
 
 
-def selected_geojson_features(input_path: Path, feature_index=None) -> list[dict]:
+def selected_geojson_features(input_path: Path, feature_index=None, feature_indices=None) -> list[dict]:
     data = json.loads(input_path.read_text(encoding="utf-8"))
     features = data.get("features") or []
-    if feature_index in (None, ""):
+    raw_indices = feature_indices if isinstance(feature_indices, list) else None
+    if raw_indices is None and feature_index not in (None, ""):
+        raw_indices = [feature_index]
+    if not raw_indices:
         return features
 
-    index = int(feature_index)
-    if index < 0 or index >= len(features):
-        raise ValueError("Selected parcel was not found in the input file.")
-    return [features[index]]
+    indices = sorted({int(index) for index in raw_indices})
+    if any(index < 0 or index >= len(features) for index in indices):
+        raise ValueError("One or more selected parcels were not found in the input file.")
+    return [features[index] for index in indices]
 
 
 def lnglat_bounds(features: list[dict]) -> tuple[float, float, float, float]:
@@ -962,9 +965,15 @@ def detect_water_polygons_in_bounds(bounds, mapbox_token: str, clip_features: li
     return polygons, method
 
 
-def auto_generate_water(input_path: Path, mapbox_token: str, feature_index=None, progress_callback=None) -> AutoWaterResult:
-    selected_features = selected_geojson_features(input_path, feature_index)
-    if feature_index in (None, "") and len(selected_features) > 1:
+def auto_generate_water(
+    input_path: Path,
+    mapbox_token: str,
+    feature_index=None,
+    feature_indices=None,
+    progress_callback=None,
+) -> AutoWaterResult:
+    selected_features = selected_geojson_features(input_path, feature_index, feature_indices)
+    if len(selected_features) > 1:
         polygons, method = detect_water_polygons_per_feature(
             selected_features,
             mapbox_token,

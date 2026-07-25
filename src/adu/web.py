@@ -273,25 +273,29 @@ def error_payload(exc: Exception) -> dict:
     return payload
 
 
-def selected_feature_collection(input_path: Path, feature_index) -> dict | None:
-    if feature_index in (None, ""):
+def selected_feature_collection(input_path: Path, feature_index=None, feature_indices=None) -> dict | None:
+    raw_indices = feature_indices if isinstance(feature_indices, list) else None
+    if raw_indices is None and feature_index not in (None, ""):
+        raw_indices = [feature_index]
+    if not raw_indices:
         return None
 
     try:
-        index = int(feature_index)
+        indices = sorted({int(index) for index in raw_indices})
     except (TypeError, ValueError) as exc:
-        raise ValueError("Selected parcel index must be a number.") from exc
+        raise ValueError("Selected parcel indexes must be numbers.") from exc
 
     data = json.loads(input_path.read_text())
     features = data.get("features") or []
-    if index < 0 or index >= len(features):
-        raise ValueError("Selected parcel was not found in the input file.")
+    invalid = [index for index in indices if index < 0 or index >= len(features)]
+    if invalid:
+        raise ValueError("One or more selected parcels were not found in the input file.")
 
     return {
         "type": "FeatureCollection",
-        "name": f"{data.get('name', input_path.stem)}_selected_{index}",
+        "name": f"{data.get('name', input_path.stem)}_selected_{len(indices)}",
         "crs": data.get("crs"),
-        "features": [features[index]],
+        "features": [features[index] for index in indices],
     }
 
 
@@ -345,7 +349,11 @@ def run_web_analysis(payload: dict, progress_callback=None) -> dict:
     with tempfile.TemporaryDirectory(prefix="adu-web-") as temp_dir:
         output_path = Path(temp_dir) / "adu_results.geojson"
         plot_path = Path(temp_dir) / "adu_results.png"
-        selected_input = selected_feature_collection(input_path, payload.get("feature_index"))
+        selected_input = selected_feature_collection(
+            input_path,
+            feature_index=payload.get("feature_index"),
+            feature_indices=payload.get("feature_indices"),
+        )
         analysis_input_path = input_path
         if selected_input is not None:
             analysis_input_path = Path(temp_dir) / "selected_parcel.geojson"
@@ -837,6 +845,14 @@ def web_app_html() -> str:
       border-color: var(--accent);
       color: #fff;
     }
+    .lasso-box {
+      position: absolute;
+      z-index: 6;
+      pointer-events: none;
+      border: 2px solid #0f806a;
+      background: rgba(15, 128, 106, 0.14);
+      box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.72);
+    }
     .viewer img {
       display: block;
       max-width: 100%;
@@ -1036,6 +1052,7 @@ def web_app_html() -> str:
             <option value="satellite">Satellite</option>
           </select>
           <button id="goToParcels" type="button" disabled>Go to Parcels</button>
+          <button id="selectParcels" type="button">Select Parcels</button>
           <button id="drawWater" type="button">Draw Water</button>
           <button id="saveWater" type="button" disabled>Save Water</button>
           <button id="clearWaterDraw" type="button" class="secondary" disabled>Clear</button>
@@ -1068,6 +1085,7 @@ def web_app_html() -> str:
     const saveWaterButton = document.querySelector("#saveWater");
     const clearWaterDrawButton = document.querySelector("#clearWaterDraw");
     const goToParcelsButton = document.querySelector("#goToParcels");
+    const selectParcelsButton = document.querySelector("#selectParcels");
     const mapStyleSelect = document.querySelector("#mapStyle");
     const mapStyles = {
       light: "mapbox://styles/mapbox/light-v11",
@@ -1092,10 +1110,16 @@ def web_app_html() -> str:
     let selectedWaterData = null;
     let latestResultsData = null;
     let selectedParcelFeatureIndex = null;
+    let selectedParcelFeatureIndexes = [];
     let hoveredParcelFeatureIndex = null;
     let parcelPopup = null;
+    let selectionPopup = null;
     let draw = null;
     let isDrawingWater = false;
+    let isSelectingParcels = false;
+    let lassoStartPoint = null;
+    let lassoBoxElement = null;
+    let suppressNextParcelClick = false;
     let mapParcelInteractionsBound = false;
 
     function hasWaterFeatures(data) {
@@ -1300,6 +1324,152 @@ def web_app_html() -> str:
       map.setFilter("parcel-hover-line", filter);
     }
 
+    function selectedParcelFilter() {
+      return selectedParcelFeatureIndexes.length
+        ? ["in", ["get", "_feature_index"], ["literal", selectedParcelFeatureIndexes]]
+        : ["==", ["get", "_feature_index"], -1];
+    }
+
+    function updateSelectedParcelLayers() {
+      if (!mapLoaded || !map.getLayer("parcel-selected-fill")) return;
+      const filter = selectedParcelFilter();
+      map.setFilter("parcel-selected-fill", filter);
+      map.setFilter("parcel-selected-line", filter);
+    }
+
+    function setSelectedParcels(indexes) {
+      selectedParcelFeatureIndexes = Array.from(new Set(indexes.map(Number).filter(Number.isFinite))).sort((a, b) => a - b);
+      updateSelectedParcelLayers();
+      if (selectedParcelFeatureIndexes.length) {
+        setMapStatus(`${selectedParcelFeatureIndexes.length} parcel(s) selected. Run Analysis will use this selection.`);
+      }
+    }
+
+    function clearSelectedParcels() {
+      selectedParcelFeatureIndexes = [];
+      updateSelectedParcelLayers();
+      if (selectionPopup) selectionPopup.remove();
+      selectionPopup = null;
+    }
+
+    function openSelectionPopup(lngLat) {
+      if (!selectedParcelFeatureIndexes.length) return;
+      if (selectionPopup) selectionPopup.remove();
+      selectionPopup = new mapboxgl.Popup({
+        className: "parcel-popup",
+        closeButton: true,
+        closeOnClick: false,
+        anchor: "bottom"
+      })
+        .setLngLat(lngLat)
+        .setHTML(`
+          <div class="parcel-popup-form">
+            <h2>${selectedParcelFeatureIndexes.length} Parcels Selected</h2>
+            <div class="parcel-popup-actions">
+              <button class="secondary" type="button" data-action="clear-selection">Clear</button>
+              <button type="button" data-action="auto-water-selection">Auto Water</button>
+            </div>
+          </div>
+        `)
+        .addTo(map);
+
+      const popupElement = selectionPopup.getElement();
+      popupElement.querySelector('[data-action="clear-selection"]').addEventListener("click", () => {
+        clearSelectedParcels();
+        setMapStatus("Parcel selection cleared.", false);
+      });
+      popupElement.querySelector('[data-action="auto-water-selection"]').addEventListener("click", async event => {
+        const indexes = [...selectedParcelFeatureIndexes];
+        if (!indexes.length) return;
+        const button = event.currentTarget;
+        button.disabled = true;
+        button.textContent = "Finding...";
+        try {
+          await autoDetectWater(indexes);
+        } finally {
+          button.disabled = false;
+          button.textContent = "Auto Water";
+        }
+      });
+    }
+
+    function updateSelectParcelsButton() {
+      selectParcelsButton.classList.toggle("active", isSelectingParcels);
+      selectParcelsButton.textContent = isSelectingParcels ? "Selecting..." : "Select Parcels";
+    }
+
+    function removeLassoBox() {
+      if (lassoBoxElement) lassoBoxElement.remove();
+      lassoBoxElement = null;
+    }
+
+    function setLassoMode(active) {
+      isSelectingParcels = active;
+      lassoStartPoint = null;
+      removeLassoBox();
+      updateSelectParcelsButton();
+      if (!map) return;
+      map.getCanvas().style.cursor = active ? "crosshair" : "";
+      if (active) {
+        map.dragPan.disable();
+        setMapStatus("Drag a box around parcels to select them.");
+      } else {
+        map.dragPan.enable();
+      }
+    }
+
+    function updateLassoBox(currentPoint) {
+      if (!lassoStartPoint) return;
+      if (!lassoBoxElement) {
+        lassoBoxElement = document.createElement("div");
+        lassoBoxElement.className = "lasso-box";
+        document.querySelector(".map-panel").append(lassoBoxElement);
+      }
+      const mapRect = map.getContainer().getBoundingClientRect();
+      const startX = lassoStartPoint.x + mapRect.left;
+      const startY = lassoStartPoint.y + mapRect.top;
+      const currentX = currentPoint.x + mapRect.left;
+      const currentY = currentPoint.y + mapRect.top;
+      const panelRect = document.querySelector(".map-panel").getBoundingClientRect();
+      lassoBoxElement.style.left = `${Math.min(startX, currentX) - panelRect.left}px`;
+      lassoBoxElement.style.top = `${Math.min(startY, currentY) - panelRect.top}px`;
+      lassoBoxElement.style.width = `${Math.abs(currentX - startX)}px`;
+      lassoBoxElement.style.height = `${Math.abs(currentY - startY)}px`;
+    }
+
+    function finishLassoSelection(endPoint) {
+      if (!lassoStartPoint || !mapLoaded) return;
+      const minX = Math.min(lassoStartPoint.x, endPoint.x);
+      const maxX = Math.max(lassoStartPoint.x, endPoint.x);
+      const minY = Math.min(lassoStartPoint.y, endPoint.y);
+      const maxY = Math.max(lassoStartPoint.y, endPoint.y);
+      removeLassoBox();
+      lassoStartPoint = null;
+      if (Math.abs(maxX - minX) < 8 || Math.abs(maxY - minY) < 8) {
+        setMapStatus("Drag a larger box to select parcels.");
+        return;
+      }
+      const features = map.queryRenderedFeatures(
+        [
+          [minX, minY],
+          [maxX, maxY],
+        ],
+        { layers: ["parcel-fill"] }
+      );
+      const indexes = features.map(feature => Number(feature.properties?._feature_index));
+      if (!indexes.length) {
+        clearSelectedParcels();
+        setMapStatus("No parcels were found inside the selection box.");
+        return;
+      }
+      setSelectedParcels(indexes);
+      openSelectionPopup(map.unproject([(minX + maxX) / 2, (minY + maxY) / 2]));
+      suppressNextParcelClick = true;
+      window.setTimeout(() => {
+        suppressNextParcelClick = false;
+      }, 150);
+    }
+
     function openParcelPopup(feature, lngLat) {
       selectedParcelFeatureIndex = Number(feature.properties?._feature_index);
       const parcelName = feature.properties?.parcel_id ?? selectedParcelFeatureIndex + 1;
@@ -1383,6 +1553,26 @@ def web_app_html() -> str:
         }
       });
       map.addLayer({
+        id: "parcel-selected-fill",
+        type: "fill",
+        source: "parcels",
+        filter: selectedParcelFilter(),
+        paint: {
+          "fill-color": "#2a76d2",
+          "fill-opacity": 0.42
+        }
+      });
+      map.addLayer({
+        id: "parcel-selected-line",
+        type: "line",
+        source: "parcels",
+        filter: selectedParcelFilter(),
+        paint: {
+          "line-color": "#124f96",
+          "line-width": 3
+        }
+      });
+      map.addLayer({
         id: "water-fill",
         type: "fill",
         source: "water",
@@ -1442,12 +1632,12 @@ def web_app_html() -> str:
       if (!mapParcelInteractionsBound) {
         mapParcelInteractionsBound = true;
         map.on("click", "parcel-fill", event => {
-          if (isDrawingWater) return;
+          if (isDrawingWater || isSelectingParcels || suppressNextParcelClick) return;
           const feature = event.features && event.features[0];
           if (feature) openParcelPopup(feature, event.lngLat);
         });
         map.on("mousemove", "parcel-fill", event => {
-          if (isDrawingWater) return;
+          if (isDrawingWater || isSelectingParcels) return;
           map.getCanvas().style.cursor = "pointer";
           const feature = event.features && event.features[0];
           if (!feature) return;
@@ -1458,6 +1648,21 @@ def web_app_html() -> str:
           map.getCanvas().style.cursor = "";
           setHoveredParcel(null);
         });
+        map.on("mousedown", event => {
+          if (!isSelectingParcels || event.originalEvent.button !== 0) return;
+          event.preventDefault();
+          lassoStartPoint = event.point;
+          updateLassoBox(event.point);
+        });
+        map.on("mousemove", event => {
+          if (!isSelectingParcels || !lassoStartPoint) return;
+          updateLassoBox(event.point);
+        });
+        map.on("mouseup", event => {
+          if (!isSelectingParcels || !lassoStartPoint) return;
+          finishLassoSelection(event.point);
+          setLassoMode(false);
+        });
       }
     }
 
@@ -1467,6 +1672,7 @@ def web_app_html() -> str:
       setSourceData("water", selectedWaterData || emptyFeatureCollection());
       setSourceData("adus", latestResultsData || emptyFeatureCollection());
       setHoveredParcel(hoveredParcelFeatureIndex);
+      updateSelectedParcelLayers();
     }
 
     function refreshCustomMapLayers() {
@@ -1609,6 +1815,9 @@ def web_app_html() -> str:
       const response = await fetch(`/files/${encodeURIComponent(input.value)}`);
       if (!response.ok) throw new Error(`Could not read ${input.value}.`);
       selectedParcelData = addFeatureIndexes(await response.json());
+      selectedParcelFeatureIndex = null;
+      clearSelectedParcels();
+      setLassoMode(false);
       latestResultsData = null;
       if (selectedParcelData && hasLngLatCoordinates(selectedParcelData)) {
         mapStatus.hidden = true;
@@ -1795,20 +2004,28 @@ def web_app_html() -> str:
       setMapStatus(`${link.download} exported.`);
     }
 
-    async function autoDetectWater(featureIndex = null) {
+    async function autoDetectWater(featureSelection = null) {
       autoWaterButton.disabled = true;
       autoWaterButton.textContent = "Finding...";
       startAutoProgress();
-      const useSelectedParcel = Number.isFinite(featureIndex);
+      const selectedIndexes = Array.isArray(featureSelection)
+        ? featureSelection.map(Number).filter(Number.isFinite)
+        : [];
+      const useSelectedParcels = selectedIndexes.length > 0;
+      const useSelectedParcel = !useSelectedParcels && Number.isFinite(featureSelection);
       setMapStatus(
-        useSelectedParcel
+        useSelectedParcels
+          ? `Running water detection for ${selectedIndexes.length} selected parcel(s).`
+          : useSelectedParcel
           ? "Fetching satellite image for the selected parcel area and running water detection."
           : "Running water detection for all parcels in the dataset."
       );
       try {
         const payload = { input: input.value };
-        if (useSelectedParcel) {
-          payload.feature_index = featureIndex;
+        if (useSelectedParcels) {
+          payload.feature_indices = selectedIndexes;
+        } else if (useSelectedParcel) {
+          payload.feature_index = featureSelection;
         }
         const result = await streamAutoWater(payload);
         await loadDatasets();
@@ -1860,12 +2077,17 @@ def web_app_html() -> str:
       goToSelectedParcels();
     });
 
+    selectParcelsButton.addEventListener("click", () => {
+      setLassoMode(!isSelectingParcels);
+    });
+
     autoWaterButton.addEventListener("click", () => {
       autoDetectWater();
     });
 
     drawWaterButton.addEventListener("click", () => {
       if (!draw) return;
+      setLassoMode(false);
       isDrawingWater = true;
       draw.changeMode("draw_polygon");
       updateDrawButtons();
@@ -2059,6 +2281,9 @@ def web_app_html() -> str:
     form.addEventListener("submit", async event => {
       event.preventDefault();
       const payload = Object.fromEntries(new FormData(form).entries());
+      if (selectedParcelFeatureIndexes.length) {
+        payload.feature_indices = selectedParcelFeatureIndexes;
+      }
       await runAnalysisPayload(payload);
     });
 
@@ -2193,6 +2418,7 @@ class AduWebHandler(BaseHTTPRequestHandler):
                 input_path=input_path,
                 mapbox_token=mapbox_access_token(),
                 feature_index=payload.get("feature_index"),
+                feature_indices=payload.get("feature_indices"),
             )
         except Exception as exc:
             traceback.print_exc()
@@ -2257,6 +2483,7 @@ class AduWebHandler(BaseHTTPRequestHandler):
                 input_path=input_path,
                 mapbox_token=mapbox_access_token(),
                 feature_index=payload.get("feature_index"),
+                feature_indices=payload.get("feature_indices"),
                 progress_callback=progress_callback,
             )
             self.send_stream_event(
