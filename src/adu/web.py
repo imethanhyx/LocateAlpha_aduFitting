@@ -367,6 +367,7 @@ def run_web_analysis(payload: dict, progress_callback=None) -> dict:
             angle_precision=mode_settings["angle_precision"],
             setback=coerce_float(payload, "setback", 5.0, minimum=0.0),
             building_clearance=coerce_float(payload, "building_clearance", 1.0, minimum=0.0),
+            water_clearance=coerce_float(payload, "water_clearance", 0.0, minimum=0.0),
             min_width=0.0 if use_fixed_dimensions else 10.0,
             min_height=0.0 if use_fixed_dimensions else 10.0,
             max_aspect_ratio=mode_settings["max_aspect_ratio"],
@@ -1012,6 +1013,7 @@ def web_app_html() -> str:
           <div class="grid2">
             <label>Distance from boundary<input name="setback" type="number" min="0" step="any" value="5"></label>
             <label>Distance from house<input name="building_clearance" type="number" min="0" step="any" value="1"></label>
+            <label>Distance from water<input name="water_clearance" type="number" min="0" step="any" value="0"></label>
           </div>
         </fieldset>
         <button id="autoWater" type="button">Auto Water Dataset</button>
@@ -1091,8 +1093,8 @@ def web_app_html() -> str:
       light: "mapbox://styles/mapbox/light-v11",
       satellite: "mapbox://styles/mapbox/satellite-streets-v12"
     };
-    const waterHighlightFill = "#ffd21f";
-    const waterHighlightLine = "#9b6a00";
+    const waterHighlightFill = "#2a76d2";
+    const waterHighlightLine = "#124f96";
     const autoProgressWrap = document.querySelector("#autoProgressWrap");
     const autoProgressFill = document.querySelector("#autoProgressFill");
     const autoProgressPct = document.querySelector("#autoProgressPct");
@@ -1472,6 +1474,7 @@ def web_app_html() -> str:
 
     function openParcelPopup(feature, lngLat) {
       selectedParcelFeatureIndex = Number(feature.properties?._feature_index);
+      const popupFeatureIndex = selectedParcelFeatureIndex;
       const parcelName = feature.properties?.parcel_id ?? selectedParcelFeatureIndex + 1;
       if (parcelPopup) parcelPopup.remove();
       parcelPopup = new mapboxgl.Popup({
@@ -1487,6 +1490,7 @@ def web_app_html() -> str:
             <div class="grid2">
               <label>Distance from boundary<input name="setback" type="number" min="0" step="any" value="5"></label>
               <label>Distance from house<input name="building_clearance" type="number" min="0" step="any" value="1"></label>
+              <label>Distance from water<input name="water_clearance" type="number" min="0" step="any" value="0"></label>
               <label>ADU width<input name="adu_width" type="number" min="1" step="any" value="20"></label>
               <label>ADU length<input name="adu_height" type="number" min="1" step="any" value="30"></label>
             </div>
@@ -1502,12 +1506,12 @@ def web_app_html() -> str:
       const popupElement = parcelPopup.getElement();
       popupElement.querySelector('[data-action="cancel"]').addEventListener("click", () => parcelPopup.remove());
       popupElement.querySelector('[data-action="auto-water"]').addEventListener("click", async event => {
-        if (!Number.isFinite(selectedParcelFeatureIndex)) return;
+        if (!Number.isFinite(popupFeatureIndex)) return;
         const button = event.currentTarget;
         button.disabled = true;
         button.textContent = "Finding...";
         try {
-          await autoDetectWater(selectedParcelFeatureIndex);
+          await autoDetectWater(popupFeatureIndex);
         } finally {
           button.disabled = false;
           button.textContent = "Auto Water";
@@ -1515,11 +1519,12 @@ def web_app_html() -> str:
       });
       popupElement.querySelector("form").addEventListener("submit", async event => {
         event.preventDefault();
-        if (!Number.isFinite(selectedParcelFeatureIndex)) return;
+        if (!Number.isFinite(popupFeatureIndex)) return;
         const payload = Object.fromEntries(new FormData(event.currentTarget).entries());
         payload.input = input.value;
+        payload.water_layer = waterLayer.value;
         payload.search_mode = document.querySelector('input[name="search_mode"]:checked')?.value || "balanced";
-        payload.feature_index = selectedParcelFeatureIndex;
+        payload.feature_index = popupFeatureIndex;
         payload.fixed_dimensions = true;
         parcelPopup.remove();
         await runAnalysisPayload(payload);

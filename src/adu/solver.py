@@ -127,6 +127,7 @@ def solve(args: argparse.Namespace, progress_callback=None) -> None:
             parcel_setback=args.setback,
             building_clearance=args.building_clearance,
             blocked_geom=parcel_water,
+            blocked_clearance=getattr(args, "water_clearance", 0.0),
         )
         if buildable is not None:
             buildable_rows.append({"parcel_id": parcel_id, "geometry": buildable})
@@ -287,5 +288,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--water-layer",
         default=None,
         help="Optional GeoJSON file with water/unavailable polygons to subtract from buildable area.",
+    )
+    parser.add_argument(
+        "--water-clearance",
+        type=float,
+        default=0.0,
+        help="Required clearance around water/unavailable polygons.",
     )
     return parser

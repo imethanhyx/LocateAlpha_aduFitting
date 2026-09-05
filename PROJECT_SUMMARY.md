@@ -7,7 +7,12 @@ This project is a local web app for ADU placement analysis. It reads parcel/hous
 The current app runs at:
 
 ```bash
-MAPBOX_ACCESS_TOKEN="your_mapbox_token_here" .venv311/bin/python main.py --web --port 8765
+MAPBOX_ACCESS_TOKEN="pk.eyJ1IjoiaW1ldGhhbmhlIiwiYSI6ImNtcWpiMXo3ZTBndHAycXF4bDVkMXN1MjMifQ._nEUqa413n_d6LYJZrA6lw" \
+ADU_WATER_BACKEND=segment \
+ADU_WATER_ENDPOINT="https://sam3api.locatealpha.com/segment" \
+ADU_GEOSAM_WATER_PROMPT="swimming pool" \
+ADU_GEOSAM_THRESHOLD=0.35 \
+.venv311/bin/python main.py --web --port 8765
 ```
 
 Then open:
@@ -72,6 +77,7 @@ Internship/
     adu_sample.txt
     backup.txt
     auto_water.geojson
+    adu_sample_30_bottom_left.geojson
     custom_water.geojson
     parcels.geojson
     water_sample.geojson
@@ -89,7 +95,7 @@ Internship/
 - `src/adu/geometry.py`: geometry cleanup and rectangle search algorithm.
 - `src/adu/plotting.py`: Matplotlib plot generation.
 - `src/adu/solver.py`: command-line solving workflow.
-- `src/adu/sam_water.py`: auto-creates water polygons. It tries GeoSAM/SAM3 text-prompt detection first and falls back to the older SAM 2 plus color-filter workflow if GeoSAM is unavailable or fails.
+- `src/adu/sam_water.py`: auto-creates water polygons. It supports local GeoSAM/SAM3, GeoJSON cloud endpoints, Gradio endpoints, and the direct multipart `/segment` API. It can run over the full dataset, one parcel, or a selected list of parcel indexes. Local mode can fall back to the older SAM 2 plus color-filter workflow if SAM3 is unavailable or fails.
 - `src/adu/water.py`: loads water/unavailable polygons and converts water-labeled features into blocked geometry.
 - `src/adu/web.py`: local HTTP server, API routes, HTML/CSS/JavaScript UI.
 - `data/`: input parcel files.
@@ -114,8 +120,11 @@ User-facing controls:
 - Distance from house
 - Optional water layer
 - Mapbox parcel map with parcel and ADU result overlays
+- `Auto Water Dataset` button for satellite-image water detection across the entire selected dataset
 - Parcel-click popup for testing a custom ADU size on one parcel
-- Auto Water button for satellite-image water detection with GeoSAM/SAM3, with SAM 2/color fallback
+- Parcel-click popup `Auto Water` action for generating water only for that parcel
+- `Select Parcels` map tool for dragging a rectangular lasso over parcels
+- Lasso selection popup for clearing the selection or running Auto Water only on the selected parcels
 
 Technical controls were hidden from users:
 
@@ -202,7 +211,12 @@ so the progress bar is hidden until analysis starts.
 Start web app:
 
 ```bash
-MAPBOX_ACCESS_TOKEN="your_mapbox_token_here" .venv311/bin/python main.py --web --port 8765
+MAPBOX_ACCESS_TOKEN="pk.eyJ1IjoiaW1ldGhhbmhlIiwiYSI6ImNtcWpiMXo3ZTBndHAycXF4bDVkMXN1MjMifQ._nEUqa413n_d6LYJZrA6lw" \
+ADU_WATER_BACKEND=segment \
+ADU_WATER_ENDPOINT="https://sam3api.locatealpha.com/segment" \
+ADU_GEOSAM_WATER_PROMPT="swimming pool" \
+ADU_GEOSAM_THRESHOLD=0.35 \
+.venv311/bin/python main.py --web --port 8765
 ```
 
 Open:
@@ -218,6 +232,32 @@ Ctrl + C
 ```
 
 You only need to restart the server after changing Python code. If only data files change, usually just refresh the page or rerun analysis.
+
+## Render Deployment
+
+`render.yaml` defines the public web service:
+
+```text
+adu-placement-analysis
+```
+
+Render uses Python 3.11 and starts the app with:
+
+```bash
+python main.py --web --host 0.0.0.0
+```
+
+The Render configuration now sets Auto Water to use the direct SAM3 segment API instead of trying to run local SAM3/SAM2 inside the Render web process:
+
+```text
+ADU_WATER_BACKEND=segment
+ADU_WATER_ENDPOINT=https://sam3api.locatealpha.com/segment
+ADU_GEOSAM_WATER_PROMPT=swimming pool
+ADU_GEOSAM_THRESHOLD=0.35
+ADU_WATER_BATCH_MAX_FEATURES=1
+```
+
+`MAPBOX_ACCESS_TOKEN` is still a secret env var in Render (`sync: false`) and must be configured in the Render dashboard. If Render says Auto Water hit a limit, first confirm these segment env vars are present in the deployed service; otherwise the app may fall back to local inference and exceed Render instance resources.
 
 ## Mapbox Overlay
 
@@ -238,7 +278,12 @@ MAPBOX_ACCESS_TOKEN
 Always start the web server with a token so the Mapbox parcel map and Auto Water features work:
 
 ```bash
-MAPBOX_ACCESS_TOKEN="your_mapbox_token_here" .venv311/bin/python main.py --web --port 8765
+MAPBOX_ACCESS_TOKEN="pk.eyJ1IjoiaW1ldGhhbmhlIiwiYSI6ImNtcWpiMXo3ZTBndHAycXF4bDVkMXN1MjMifQ._nEUqa413n_d6LYJZrA6lw" \
+ADU_WATER_BACKEND=segment \
+ADU_WATER_ENDPOINT="https://sam3api.locatealpha.com/segment" \
+ADU_GEOSAM_WATER_PROMPT="swimming pool" \
+ADU_GEOSAM_THRESHOLD=0.35 \
+.venv311/bin/python main.py --web --port 8765
 ```
 
 The frontend loads the selected input file as a parcel overlay from:
@@ -258,12 +303,21 @@ The default selected dataset is `adu_sample.txt` because it uses longitude/latit
 - ADU width
 - ADU length
 
+The popup also has an `Auto Water` button. That action runs satellite-image water detection only for the clicked parcel and saves the result to `data/auto_water.geojson`.
+
 Submitting the popup analyzes only the selected parcel. The solver first computes the largest possible ADU using the fixed 10x10 minimum, then compares the requested ADU dimensions against that result.
 
 - If the requested ADU fits, the app runs a fixed-dimension placement and displays the entered ADU size on the selected parcel.
 - If the requested ADU does not fit, the app shows a warning message and gives the largest possible ADU dimensions and area for that parcel. This fallback ignores the normal 10x10 minimum so it can report smaller possible rectangles such as 6x9. Fallback ADUs are colored red on the map and in the generated plot.
 
 The result payload includes both `shown_adu` and `best_possible` so the UI can distinguish the fixed entered ADU from the largest possible ADU. The Matplotlib plot title is now neutral (`ADU Placement Results`) because the green rectangle may be either a fixed entered ADU or the largest possible fallback. The raw solver log block at the bottom of the UI was removed.
+
+The map also has a `Select Parcels` tool. When active, the user drags a rectangular box over the map; all rendered parcels inside/intersecting the box become selected and are highlighted in blue. The selection popup appears at the box center and offers:
+
+- `Auto Water`: runs water detection only for the selected parcels.
+- `Clear`: clears the lasso selection.
+
+If parcels are lasso-selected, the main `Run Analysis` form sends `feature_indices` and analyzes only that selected group. Dataset changes clear the lasso selection.
 
 ## Water Layer / SAM-Ready Workflow
 
@@ -283,14 +337,19 @@ Or draw water manually in the map:
 4. Click `Save Water`.
 5. The app saves `data/custom_water.geojson` and selects it as the active water layer.
 
-Or auto-generate water from satellite imagery:
+Or auto-generate water from satellite imagery for the whole dataset:
 
-1. Click `Auto Water`.
+1. Click `Auto Water Dataset`.
 2. The backend reads the selected input file and detects water inside valid parcel geometry only. It does not depend on where the user has panned or zoomed the map.
-3. For a single parcel, it runs one detection around that parcel. For a multi-parcel file, it groups nearby parcels into batches, runs one detection per batch, clips detections back to the parcels in that batch, and merges the results.
+3. For a single parcel, it runs one detection around that parcel. For a multi-parcel file, it now runs one tight detection per parcel by default, clips detections back to that parcel, and merges the results. This is slower than batching but preserves more satellite-image detail for small pools.
 4. The backend calls SAM3 with Mapbox satellite imagery and the text prompt `swimming pool`.
 5. The detector filters by confidence and area, converts masks into longitude/latitude polygons, saves `data/auto_water.geojson`, and selects it as the active water layer.
 6. In local development mode, if GeoSAM/SAM3 is unavailable or fails, the backend falls back to the older SAM 2/color workflow: fetch a Mapbox static satellite image, segment masks with SAM 2 when available, keep water-colored components, and save the same `data/auto_water.geojson` output.
+
+Or auto-generate water for only part of the dataset:
+
+- Click one parcel and use the popup `Auto Water` button for that single parcel.
+- Click `Select Parcels`, drag a box around multiple parcels, then use the selection popup `Auto Water` button. The browser sends `feature_indices`, so `/api/auto-water-stream` processes only those selected parcels.
 
 The water layer is drawn as a semi-transparent yellow highlight on the Mapbox map and in the generated Matplotlib plot. The solver subtracts water from the buildable area before searching for ADU rectangles.
 
@@ -339,11 +398,14 @@ ADU_GEOSAM_WATER_PROMPT="swimming pool"
 ADU_GEOSAM_ZOOM=18
 ADU_GEOSAM_THRESHOLD=0.35
 ADU_GEOSAM_MIN_AREA_M2=2
-ADU_WATER_BATCH_MAX_FEATURES=12
+ADU_WATER_BATCH_MAX_FEATURES=1
 ADU_WATER_BATCH_MAX_VIEW_DEGREES=0.006
+ADU_WATER_ENABLE_COLOR_FALLBACK=false
 ```
 
-Batching is used only for multi-parcel Auto Water runs. It keeps the detection view under `ADU_WATER_BATCH_MAX_VIEW_DEGREES`, so large datasets use far fewer SAM3 calls without asking SAM3 to inspect an overly large area. On `data/adu_sample.txt`, 790 parcels currently group into 67 batched detection calls.
+Accuracy-first Auto Water uses `ADU_WATER_BATCH_MAX_FEATURES=1`, which sends one parcel at a time to SAM3. Raising the value re-enables nearby-parcel batching and can reduce runtime, but it makes each water feature smaller in the satellite crop and can reduce detection accuracy.
+
+For remote SAM3 backends such as `gradio` or `cloud`, color/SAM2 fallback is disabled by default. This prevents large runs from turning SAM3 misses into false-positive color detections. Set `ADU_WATER_ENABLE_COLOR_FALLBACK=true` only when recall is more important than false-positive control.
 
 ## Cloud SAM3 / Inference Endpoint Plan
 
@@ -354,9 +416,9 @@ An inference endpoint is a web API that runs an AI model on a cloud machine. In 
 Plain-language flow:
 
 ```text
-User clicks Auto Water
+User clicks Auto Water Dataset, parcel popup Auto Water, or selected-parcels Auto Water
   -> ADU backend reads the selected parcel file
-  -> ADU backend sends one selected parcel or one nearby-parcel batch at a time to the SAM3 endpoint
+  -> ADU backend sends the whole dataset, one clicked parcel, or the selected parcel indexes to the water detector
   -> Cloud GPU runs SAM3 with the prompt "swimming pool"
   -> Endpoint returns water polygons
   -> ADU backend clips polygons to the selected parcel or batch parcels and saves data/auto_water.geojson
@@ -377,9 +439,18 @@ ADU_WATER_ENDPOINT=https://your-sam3-endpoint.example.com/detect
 ADU_WATER_API_KEY=your-endpoint-key
 ```
 
+or:
+
+```bash
+ADU_WATER_BACKEND=segment
+ADU_WATER_ENDPOINT=https://sam3api.locatealpha.com/segment
+```
+
 `local` means this machine runs GeoSAM/SAM3 directly. This is useful for development.
 
 `cloud` means this app calls a separate SAM3 web service. This is the recommended production setup. In cloud mode, the app intentionally rejects responses whose `method` does not include `sam3`; this avoids silently switching to a weaker model and compromising detection quality.
+
+`segment` means this app fetches the satellite image itself, posts it as multipart form data to a direct SAM3 API, then converts returned masks into parcel-clipped water polygons locally. This is the current Render production configuration.
 
 The cloud endpoint should accept JSON like:
 
@@ -406,6 +477,33 @@ And return:
 }
 ```
 
+The direct segment endpoint accepts multipart form data like:
+
+```bash
+curl -L "https://sam3api.locatealpha.com/segment" \
+  -F "files=@satellite.png" \
+  -F "text_query=swimming pool" \
+  -F "conf_thresh=0.35"
+```
+
+It returns a list of file results:
+
+```json
+[
+  {
+    "filename": "satellite.png",
+    "masks": [
+      {
+        "score": 0.85,
+        "mask_png_b64": "..."
+      }
+    ]
+  }
+]
+```
+
+`src/adu/sam_water.py` supports `mask_png_b64` plus several fallback mask formats such as nested arrays, base64 image fields, and RLE-style dictionaries.
+
 Good hosting options:
 
 - Modal: easiest for a custom Python GPU endpoint and fast iteration.
@@ -415,7 +513,7 @@ Good hosting options:
 
 Recommended path: use Modal first for the SAM3 endpoint, then point this app's `ADU_WATER_ENDPOINT` at the Modal URL.
 
-Current Modal endpoint work:
+Historical/alternative Modal endpoint work:
 
 ```text
 modal_sam3_endpoint.py
@@ -458,11 +556,19 @@ If the Modal secret `ADU_WATER_API_KEY` is set, include:
 -H "Authorization: Bearer YOUR_KEY"
 ```
 
-Latest verification:
+Modal verification from the earlier cloud endpoint path:
 
 - Parcel 244 direct Modal detection returned the correct swimming pool among tile-level detections, with centroid near `-122.012858, 37.360757`.
 - Cloud-mode app detection for Parcel 244 returned `feature_count=1` and `method="modal/sam3 (swimming pool)"`.
 - Full `data/adu_sample.txt` run used 67 batched calls for 790 parcels, found 45 water features, and took 493.246 seconds. Many batches still fell back to SAM2/color because SAM3 returned no polygons after parcel clipping, so fallback remains a significant runtime cost.
+
+Current segment endpoint verification:
+
+- `GET https://sam3api.locatealpha.com/segment` returned `405 Allow: POST`, confirming TLS and routing.
+- Multipart `POST /segment` with a generated parcel satellite PNG returned `HTTP 200`.
+- The live segment response used `masks[].mask_png_b64`, which the app now parses.
+- One-parcel app test with `ADU_WATER_BACKEND=segment` generated one water polygon.
+- Selected-parcels Auto Water test with `feature_indices: [0, 1, 2]` streamed `total: 3` and generated one water polygon.
 
 SAM 2 fallback files:
 
@@ -520,5 +626,8 @@ Last verified:
 - Non-stream `/api/run` still returns valid results.
 - `/api/mapbox-token` returns the configured Mapbox token, or an empty string if not set.
 - `/api/auto-water-layer` and `/api/auto-water-stream` try GeoSAM/SAM3 prompt-based water detection and return `auto_water.geojson`.
-- Modal cloud Auto Water was verified on Parcel 244 and on the full `data/adu_sample.txt` dataset. The full run found 45 water features in 493.246 seconds using 67 batched calls for 790 parcels.
+- The direct segment API was verified with multipart `POST /segment`, `mask_png_b64` parsing, one-parcel Auto Water, and selected-parcels Auto Water.
+- `/api/run` accepts `feature_indices` from the lasso selection and analyzes only the selected parcel group.
+- The served UI includes `Select Parcels`, the lasso highlight layers, the selection popup, `Auto Water Dataset`, and parcel/selection popup Auto Water actions.
+- Modal cloud Auto Water was previously verified on Parcel 244 and on the full `data/adu_sample.txt` dataset. The full run found 45 water features in 493.246 seconds using 67 batched calls for 790 parcels.
 - `last_working_version.py` was not modified.

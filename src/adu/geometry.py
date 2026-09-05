@@ -108,6 +108,7 @@ def buildable_area(
     parcel_setback: float,
     building_clearance: float,
     blocked_geom=None,
+    blocked_clearance: float = 0.0,
 ):
     parcel_geom = clean_geometry(parcel_geom)
     if parcel_geom is None:
@@ -127,6 +128,8 @@ def buildable_area(
 
     blocked_geom = clean_geometry(blocked_geom)
     if parcel_geom is not None and blocked_geom is not None:
+        if blocked_clearance > 0:
+            blocked_geom = clean_geometry(blocked_geom.buffer(blocked_clearance))
         parcel_geom = clean_geometry(parcel_geom.difference(blocked_geom))
 
     return parcel_geom
