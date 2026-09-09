@@ -952,6 +952,15 @@ def web_app_html() -> str:
       overflow: hidden;
       box-shadow: 0 8px 22px rgba(21, 32, 29, 0.14) !important;
     }
+    .mapboxgl-ctrl-scale {
+      border-color: #1f3d35;
+      color: var(--ink);
+      background: rgba(255, 255, 255, 0.92);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 750;
+      box-shadow: 0 6px 18px rgba(23, 33, 31, 0.12);
+    }
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after {
         transition-duration: 0.01ms !important;
@@ -1715,6 +1724,7 @@ def web_app_html() -> str:
         zoom: 3
       });
       map.addControl(new mapboxgl.NavigationControl({ showCompass: false }), "top-right");
+      map.addControl(new mapboxgl.ScaleControl({ maxWidth: 140, unit: "imperial" }), "bottom-right");
       draw = new MapboxDraw({
         displayControlsDefault: false,
         controls: {
