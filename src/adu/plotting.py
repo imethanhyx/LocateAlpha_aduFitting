@@ -2,9 +2,113 @@
 
 from __future__ import annotations
 
-from shapely.geometry import Polygon
+import math
+
+from shapely.geometry import Polygon, box
 
 from src.adu.geometry import polygon_parts
+
+FEET_PER_METER = 3.280839895
+
+
+def nice_scale_length(max_length: float) -> float | None:
+    if max_length <= 0:
+        return None
+
+    magnitude = 10 ** int(math.floor(math.log10(max_length)))
+    for multiplier in (5, 2, 1):
+        candidate = multiplier * magnitude
+        if candidate <= max_length:
+            return candidate
+    return magnitude / 2
+
+
+def feet_per_plot_unit(crs) -> float:
+    if crs is None:
+        return 1.0
+
+    unit_name = ""
+    try:
+        unit_name = str(crs.axis_info[0].unit_name or "").lower()
+    except (AttributeError, IndexError):
+        return 1.0
+
+    if "metre" in unit_name or "meter" in unit_name:
+        return FEET_PER_METER
+    if "foot" in unit_name or "feet" in unit_name:
+        return 1.0
+    return 1.0
+
+
+def geometry_items(*geodataframes):
+    for gdf in geodataframes:
+        if gdf is None or gdf.empty:
+            continue
+        for geom in gdf.geometry:
+            if geom is not None and not geom.is_empty:
+                yield geom
+
+
+def draw_scale_bar(ax, crs, occupied_geometries=()) -> None:
+    minx, maxx = ax.get_xlim()
+    miny, maxy = ax.get_ylim()
+    x_span = abs(maxx - minx)
+    y_span = abs(maxy - miny)
+    if x_span <= 0 or y_span <= 0:
+        return
+
+    feet_factor = feet_per_plot_unit(crs)
+    label_length_feet = nice_scale_length(x_span * feet_factor * 0.22)
+    if label_length_feet is None:
+        return
+
+    bar_length = label_length_feet / feet_factor
+    padding_x = x_span * 0.055
+    padding_y = y_span * 0.065
+    tick_height = y_span * 0.012
+    x_options = (minx + padding_x, maxx - padding_x - bar_length)
+    y0 = miny + padding_y
+    label_top = y0 + y_span * 0.052
+    bar_boxes = [
+        box(x0, y0 - tick_height, x0 + bar_length, label_top)
+        for x0 in x_options
+    ]
+    occupied = list(occupied_geometries)
+    overlaps = [
+        sum(candidate.intersection(geom).area for geom in occupied if candidate.intersects(geom))
+        for candidate in bar_boxes
+    ]
+    x0 = x_options[0 if overlaps[0] <= overlaps[1] else 1]
+
+    ax.plot(
+        [x0, x0 + bar_length],
+        [y0, y0],
+        color="#222222",
+        linewidth=3,
+        solid_capstyle="butt",
+        zorder=25,
+    )
+    ax.plot([x0, x0], [y0 - tick_height, y0 + tick_height], color="#222222", linewidth=2, zorder=25)
+    ax.plot(
+        [x0 + bar_length, x0 + bar_length],
+        [y0 - tick_height, y0 + tick_height],
+        color="#222222",
+        linewidth=2,
+        zorder=25,
+    )
+    ax.text(
+        x0 + bar_length / 2,
+        y0 + y_span * 0.024,
+        f"{label_length_feet:g} ft",
+        ha="center",
+        va="bottom",
+        fontsize=9,
+        fontweight="bold",
+        color="#222222",
+        zorder=26,
+    )
+    ax.set_xlim(minx, maxx)
+    ax.set_ylim(miny, maxy)
 
 
 def draw_legend(ax, items: list[tuple[str, str, float]]) -> None:
@@ -215,6 +319,11 @@ def plot_results(
     ax.set_title("ADU Placement Results")
     ax.set_aspect("equal", adjustable="box")
     ax.autoscale(enable=True, axis="both", tight=True)
+    draw_scale_bar(
+        ax,
+        getattr(parcels_gdf, "crs", None),
+        geometry_items(buildings_gdf, water_gdf, results_gdf),
+    )
     ax.axis("off")
 
     fig.tight_layout(rect=[0, 0, 0.76, 1])
