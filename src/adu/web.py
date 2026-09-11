@@ -1020,9 +1020,9 @@ def web_app_html() -> str:
             <label><input type="radio" name="search_mode" value="detailed">Detailed</label>
           </div>
           <div class="grid2">
-            <label>Distance from boundary<input name="setback" type="number" min="0" step="any" value="5"></label>
-            <label>Distance from house<input name="building_clearance" type="number" min="0" step="any" value="1"></label>
-            <label>Distance from water<input name="water_clearance" type="number" min="0" step="any" value="0"></label>
+            <label>Distance from boundary (ft)<input name="setback" type="number" min="0" step="any" value="5"></label>
+            <label>Distance from house (ft)<input name="building_clearance" type="number" min="0" step="any" value="1"></label>
+            <label>Distance from water (ft)<input name="water_clearance" type="number" min="0" step="any" value="0"></label>
           </div>
         </fieldset>
         <button id="autoWater" type="button">Auto Water Dataset</button>
@@ -1497,11 +1497,11 @@ def web_app_html() -> str:
           <form class="parcel-popup-form">
             <h2>Parcel ${parcelName}</h2>
             <div class="grid2">
-              <label>Distance from boundary<input name="setback" type="number" min="0" step="any" value="5"></label>
-              <label>Distance from house<input name="building_clearance" type="number" min="0" step="any" value="1"></label>
-              <label>Distance from water<input name="water_clearance" type="number" min="0" step="any" value="0"></label>
-              <label>ADU width<input name="adu_width" type="number" min="1" step="any" value="20"></label>
-              <label>ADU length<input name="adu_height" type="number" min="1" step="any" value="30"></label>
+              <label>Distance from boundary (ft)<input name="setback" type="number" min="0" step="any" value="5"></label>
+              <label>Distance from house (ft)<input name="building_clearance" type="number" min="0" step="any" value="1"></label>
+              <label>Distance from water (ft)<input name="water_clearance" type="number" min="0" step="any" value="0"></label>
+              <label>ADU width (ft)<input name="adu_width" type="number" min="1" step="any" value="20"></label>
+              <label>ADU length (ft)<input name="adu_height" type="number" min="1" step="any" value="30"></label>
             </div>
             <div class="parcel-popup-actions">
               <button class="secondary" type="button" data-action="cancel">Cancel</button>

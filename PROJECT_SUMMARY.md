@@ -116,8 +116,9 @@ User-facing controls:
   - Fast
   - Balanced
   - Detailed
-- Distance from boundary
-- Distance from house
+- Distance from boundary, in feet
+- Distance from house, in feet
+- Distance from water, in feet
 - Optional water layer
 - Mapbox parcel map with parcel and ADU result overlays
 - `Auto Water Dataset` button for satellite-image water detection across the entire selected dataset
@@ -300,8 +301,8 @@ The default selected dataset is `adu_sample.txt` because it uses longitude/latit
 
 - distance from boundary
 - distance from house
-- ADU width
-- ADU length
+- ADU width, in feet
+- ADU length, in feet
 
 The popup also has an `Auto Water` button. That action runs satellite-image water detection only for the clicked parcel and saves the result to `data/auto_water.geojson`.
 
